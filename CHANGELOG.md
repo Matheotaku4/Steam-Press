@@ -4,7 +4,7 @@ All notable changes are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.1.0] - 2026-12-28
 
 ### Added
 
@@ -52,6 +52,11 @@ All notable changes are documented here. The format follows
 - DepotDownloader exits successfully without downloading anything when Steam refuses the
   decryption keys of a build; this is now reported instead of failing later during
   verification.
+
+### Security
+
+- `serde_json` updated to 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659.
 
 ## [1.0.5] - 2026-11-22
 
