@@ -91,6 +91,7 @@ impl Downloader for DepotDownloader {
         if output.code != 0 {
             return Err(classify_failure(output));
         }
+        check_refused_depot_keys(request, &output)?;
 
         let content_dir = stage_download(request)?;
         let manifest = content_dir.join(format!("appmanifest_{}.acf", request.appid));
@@ -268,6 +269,37 @@ fn check_session(
         ));
     }
     Ok(())
+}
+
+/// DepotDownloader exits successfully without downloading anything when Steam
+/// refuses the keys that decrypt the depots, for example for an ended playtest.
+fn check_refused_depot_keys(
+    request: &DownloadRequest,
+    output: &CommandOutput,
+) -> Result<(), DownloadError> {
+    // "Got depot key for 10 result: Blocked", with a Steam result name.
+    let locked: Vec<String> = output
+        .output
+        .lines()
+        .filter_map(|line| {
+            let (depot, result) = line
+                .trim()
+                .strip_prefix("Got depot key for ")?
+                .split_once(" result: ")?;
+            (result != "OK").then(|| format!("{depot}: {result}"))
+        })
+        .collect();
+    let received = verify::manifests_in(&request.work_dir.join(".DepotDownloader"))
+        .is_ok_and(|manifests| !manifests.is_empty());
+    if received || locked.is_empty() {
+        return Ok(());
+    }
+    Err(DownloadError::Failed(format!(
+        "Steam refuses the decryption key of the {} build to this account (depot {}); \
+         the app may be closed or not released yet, as with an ended playtest",
+        request.platform.label(),
+        locked.join(", ")
+    )))
 }
 
 fn has_steam_guard_code(code: Option<&str>) -> bool {
@@ -498,6 +530,26 @@ mod tests {
             output: "STEAM GUARD! Please enter your 2-factor auth code".to_string(),
         };
         assert_eq!(classify_failure(output), DownloadError::SteamGuardRequired);
+    }
+
+    #[test]
+    fn explains_a_refused_depot_key() {
+        let dir = crate::test_support::temp_dir("depotdownloader-locked");
+        let request = DownloadRequest::for_job(
+            GameJob::new(Platform::Linux64, "5583620"),
+            Credentials::anonymous(),
+            &dir,
+        );
+        let output = |result: &str| CommandOutput {
+            code: 0,
+            output: format!("Got depot key for 5583622 result: {result}\n"),
+        };
+        let error = check_refused_depot_keys(&request, &output("Blocked")).unwrap_err();
+        assert!(error.to_string().contains("5583622: Blocked"), "{error}");
+        assert!(check_refused_depot_keys(&request, &output("OK")).is_ok());
+        // Refused depots are normal when other depots were downloaded, like DLC not owned.
+        crate::test_support::write_manifest(&dir.join(".DepotDownloader"), 10, 20, &[]);
+        assert!(check_refused_depot_keys(&request, &output("Blocked")).is_ok());
     }
 
     #[test]
