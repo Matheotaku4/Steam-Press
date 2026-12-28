@@ -235,6 +235,9 @@ uploadcrewmode=0
 rinruusername=
 filehost=
 outputdir=
+workdir=
+downloader=
+lastplatform=
 steamcmdpath=
 depotdownloaderpath=
 sevenzippath=
@@ -315,4 +318,8 @@ promesse de rendu identique sur chaque plateforme.
 
 La file et l'historique sont enregistrés dans le dossier de configuration ; ils sont
 restaurés au lancement suivant. Le bouton de thème bascule entre clair et sombre
-immédiatement ; pour conserver le choix, utilisez **Save settings**.
+immédiatement et le choix est enregistré tout de suite. La page **Settings** permet de
+choisir le dossier de travail (**Work directory**, avec **Browse** et **Open**), et
+signale les modifications non enregistrées (**Unsaved changes**, **Discard**). Le moteur
+de téléchargement choisi et la plateforme du dernier jeu mis en file sont mémorisés pour
+le lancement suivant.

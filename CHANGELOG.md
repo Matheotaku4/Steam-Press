@@ -17,6 +17,11 @@ All notable changes are documented here. The format follows
   automatically.
 - `import` detects the platform when `--os` is omitted, accepts `--depotcache`,
   and reports `verifiedFiles` and `skippedFiles` in its JSON output.
+- The Settings page accepts a work directory (`workdir`), with Browse and Open
+  buttons for both folders, and warns when settings have unsaved changes. The
+  chosen download engine (`downloader`) is saved too.
+- The desktop app remembers the last download engine and the platform of the
+  last queued game (`lastplatform`), and uses them again at the next launch.
 
 ### Changed
 
@@ -24,6 +29,9 @@ All notable changes are documented here. The format follows
   build, branch and depots instead of the current ones, copies only official
   files, and refuses modified files or an unfinished update.
 - `import --install-dir` is gone: the folder name comes from Steam.
+- `pack` and `workshop run` use the saved download engine when `--downloader`
+  is omitted, unless the account signed in with a QR code. The command-line
+  defaults are unchanged.
 
 ### Fixed
 
@@ -38,7 +46,12 @@ All notable changes are documented here. The format follows
 - Generated app manifests list the depots that were downloaded, not those of
   every platform, and no longer claim that missing redistributables are installed.
 - Install folders keep their published name, including apostrophes.
+- Moving a prepared folder to an output directory on another drive works
+  instead of failing.
 - 7-Zip archives store symbolic links as links.
+- DepotDownloader exits successfully without downloading anything when Steam refuses the
+  decryption keys of a build; this is now reported instead of failing later during
+  verification.
 
 ## [1.0.5] - 2026-11-22
 

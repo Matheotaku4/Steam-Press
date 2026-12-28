@@ -413,12 +413,12 @@ fn check_link(
 }
 
 #[cfg(unix)]
-fn make_link(target: &str, link: &Path) -> io::Result<()> {
+pub(crate) fn make_link(target: &str, link: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(target, link)
 }
 
 #[cfg(not(unix))]
-fn make_link(_target: &str, link: &Path) -> io::Result<()> {
+pub(crate) fn make_link(_target: &str, link: &Path) -> io::Result<()> {
     Err(io::Error::other(format!(
         "{}: this build contains symbolic links, which need Linux or macOS",
         link.display()

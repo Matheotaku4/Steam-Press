@@ -2,7 +2,9 @@
 
 use crate::compressor::Compressor;
 use crate::credentials::generate_key;
+use crate::downloader::DownloaderKind;
 use crate::ini::Ini;
+use crate::platform::Platform;
 use fs2::available_space as fs_available_space;
 use std::fs;
 use std::io;
@@ -95,6 +97,12 @@ pub struct Settings {
     pub uploader: String,
     pub filehost: String,
     pub output_dir: Option<PathBuf>,
+    /// Where games are downloaded and unpacked. See [`Settings::apply`].
+    pub work_dir: Option<PathBuf>,
+    /// Preferred engine, when the account does not decide.
+    pub downloader: Option<DownloaderKind>,
+    /// Platform of the last game queued in the desktop app.
+    pub last_platform: Option<Platform>,
     pub steamcmd_path: Option<PathBuf>,
     pub depotdownloader_path: Option<PathBuf>,
     pub sevenzip_path: Option<PathBuf>,
@@ -118,6 +126,9 @@ impl Default for Settings {
             uploader: String::new(),
             filehost: String::new(),
             output_dir: None,
+            work_dir: None,
+            downloader: None,
+            last_platform: None,
             steamcmd_path: None,
             depotdownloader_path: None,
             sevenzip_path: None,
@@ -176,6 +187,9 @@ impl Settings {
         settings.uploader = text(&ini, "rinruusername");
         settings.filehost = text(&ini, "filehost");
         settings.output_dir = optional_path(&ini, "outputdir");
+        settings.work_dir = optional_path(&ini, "workdir");
+        settings.downloader = DownloaderKind::from_setting(&text(&ini, "downloader"));
+        settings.last_platform = Platform::from_key(&text(&ini, "lastplatform"));
         settings.steamcmd_path = optional_path(&ini, "steamcmdpath");
         settings.depotdownloader_path = optional_path(&ini, "depotdownloaderpath");
         settings.sevenzip_path = optional_path(&ini, "sevenzippath");
@@ -229,6 +243,7 @@ impl Settings {
 
         for (key, value) in [
             ("outputdir", &self.output_dir),
+            ("workdir", &self.work_dir),
             ("steamcmdpath", &self.steamcmd_path),
             ("depotdownloaderpath", &self.depotdownloader_path),
             ("sevenzippath", &self.sevenzip_path),
@@ -242,6 +257,19 @@ impl Settings {
                 _ => {
                     ini.remove("SSP", key);
                 }
+            }
+        }
+
+        match self.downloader {
+            Some(kind) => ini.set("SSP", "downloader", kind.setting()),
+            None => {
+                ini.remove("SSP", "downloader");
+            }
+        }
+        match self.last_platform {
+            Some(platform) => ini.set("SSP", "lastplatform", platform.key()),
+            None => {
+                ini.remove("SSP", "lastplatform");
             }
         }
 
@@ -269,8 +297,11 @@ impl Settings {
             .unwrap_or_else(|| paths.output_dir.clone())
     }
 
-    pub fn work_dir<'a>(&self, paths: &'a Paths) -> &'a Path {
-        &paths.work_dir
+    /// Uses the chosen work directory, if any.
+    pub fn apply(&self, paths: &mut Paths) {
+        if let Some(work_dir) = &self.work_dir {
+            paths.work_dir.clone_from(work_dir);
+        }
     }
 }
 
@@ -288,6 +319,9 @@ mod tests {
             uploader: "alice".into(),
             filehost: "filehost.example".into(),
             custom_compress_options: Some("-mx5".into()),
+            work_dir: Some(PathBuf::from("/games/work dir")),
+            downloader: Some(DownloaderKind::DepotDownloader),
+            last_platform: Some(Platform::Win64),
             ..Default::default()
         };
         settings.ensure_key();
@@ -299,6 +333,12 @@ mod tests {
         assert_eq!(loaded.uploader, "alice");
         assert_eq!(loaded.filehost, "filehost.example");
         assert_eq!(loaded.custom_compress_options.as_deref(), Some("-mx5"));
+        assert_eq!(
+            loaded.work_dir.as_deref(),
+            Some(Path::new("/games/work dir"))
+        );
+        assert_eq!(loaded.downloader, Some(DownloaderKind::DepotDownloader));
+        assert_eq!(loaded.last_platform, Some(Platform::Win64));
         assert_eq!(loaded.compress_password, "cs.rin.ru");
         assert!(!loaded.key.is_empty());
         assert_eq!(loaded, settings);
@@ -314,6 +354,18 @@ mod tests {
         assert!(loaded.dark_mode);
         assert_eq!(loaded.archive_password(), "cs.rin.ru");
         assert!(loaded.output_dir(&paths).ends_with("outputs"));
+        assert_eq!(loaded.downloader, None);
+        assert_eq!(loaded.last_platform, None);
+
+        let mut moved = paths.clone();
+        let chosen = Settings {
+            work_dir: Some("/games/work dir".into()),
+            ..Default::default()
+        };
+        chosen.apply(&mut moved);
+        assert_eq!(moved.work_dir, Path::new("/games/work dir"));
+        Settings::default().apply(&mut moved);
+        assert_eq!(moved.work_dir, Path::new("/games/work dir"));
     }
 
     #[test]

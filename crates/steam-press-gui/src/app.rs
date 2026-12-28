@@ -68,6 +68,13 @@ enum Tab {
     Settings,
 }
 
+/// Settings a folder can be picked for.
+#[derive(Clone, Copy)]
+enum FolderSetting {
+    Output,
+    Work,
+}
+
 #[derive(Debug, Clone)]
 struct GameForm {
     appid: String,
@@ -155,7 +162,6 @@ enum UiAction {
     StartQrLogin,
     CancelQrLogin,
     SyncDepots,
-    OpenOutput,
     ImportGames,
     ExportGames,
     ImportWorkshop,
@@ -289,6 +295,11 @@ pub struct SteamPressApp {
     queue_io_path: String,
     workshop_io_path: String,
     output_dir_text: String,
+    /// Settings as they are on disk.
+    saved_settings: Settings,
+    default_work_dir: PathBuf,
+    folder_pick: Option<(FolderSetting, Receiver<Option<PathBuf>>)>,
+    work_dir_text: String,
     steamcmd_text: String,
     depotdownloader_text: String,
     sevenzip_text: String,
@@ -342,16 +353,25 @@ impl SteamPressApp {
     }
 
     fn assemble(
-        paths: Paths,
+        mut paths: Paths,
         settings: Settings,
         depot_names: DepotNames,
         login: LoginForm,
     ) -> Self {
-        let output_dir_text = settings
-            .output_dir
-            .as_ref()
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let default_work_dir = paths.work_dir.clone();
+        let saved_settings = settings.clone();
+        settings.apply(&mut paths);
+        let output_dir_text = path_text(settings.output_dir.as_ref());
+        let work_dir_text = path_text(settings.work_dir.as_ref());
+        let downloader_kind = if login.uses_qr() {
+            DownloaderKind::DepotDownloader
+        } else {
+            settings.downloader.unwrap_or_default()
+        };
+        let mut game_form = GameForm::default();
+        if let Some(platform) = settings.last_platform {
+            game_form.platform = platform;
+        }
         let steamcmd_text = path_text(settings.steamcmd_path.as_ref());
         let depotdownloader_text = path_text(settings.depotdownloader_path.as_ref());
         let sevenzip_text = path_text(settings.sevenzip_path.as_ref());
@@ -379,18 +399,14 @@ impl SteamPressApp {
             queue_io_path: queue_file.to_string_lossy().into_owned(),
             workshop_io_path: workshop_file.to_string_lossy().into_owned(),
             paths,
+            downloader_kind,
             settings,
-            downloader_kind: if login.uses_qr() {
-                DownloaderKind::DepotDownloader
-            } else {
-                DownloaderKind::SteamCmd
-            },
             tab: Tab::Library,
             game_queue,
             workshop_queue,
             history,
             history_path,
-            game_form: GameForm::default(),
+            game_form,
             workshop_form: WorkshopForm::default(),
             login,
             qr_login: None,
@@ -407,7 +423,11 @@ impl SteamPressApp {
             depot_names,
             depot_search: String::new(),
             depot_notice: None,
+            saved_settings,
+            default_work_dir,
+            folder_pick: None,
             output_dir_text,
+            work_dir_text,
             steamcmd_text,
             depotdownloader_text,
             sevenzip_text,
@@ -621,6 +641,40 @@ impl SteamPressApp {
     fn start_games(&mut self, context: &egui::Context) {
         let jobs = self.game_queue.jobs();
         self.start_game_jobs(jobs, context, true);
+    }
+
+    fn add_game(&mut self) {
+        let appid = self.game_form.appid.trim().to_string();
+        if !appid.parse::<u64>().map(|value| value > 0).unwrap_or(false) {
+            self.error = Some("Enter a valid numeric App ID.".to_string());
+            return;
+        }
+        let platform = self.game_form.platform;
+        let job = GameJob::new(platform, appid).with_branch(
+            self.game_form.branch.clone(),
+            self.game_form.branch_password.clone(),
+        );
+        if self.game_queue.push(job) {
+            self.game_form.appid.clear();
+            self.game_form.branch_password.clear();
+            self.game_search.clear();
+            self.game_search_results.clear();
+            self.game_search_error = None;
+            self.error = None;
+            self.status_message = Some("Game added to the queue.".to_string());
+            self.persist_queues();
+            self.remember_platform(platform);
+        } else {
+            self.error = Some("That job is already queued.".to_string());
+        }
+    }
+
+    /// Remembers the platform of the last queued game for the next launch.
+    fn remember_platform(&mut self, platform: Platform) {
+        if self.saved_settings.last_platform == Some(platform) {
+            return;
+        }
+        self.set_choice(|settings| settings.last_platform = Some(platform));
     }
 
     fn start_game_jobs(
@@ -951,23 +1005,146 @@ impl SteamPressApp {
         }
     }
 
+    /// Settings with the edits that are not saved yet.
+    fn edited_settings(&self) -> Settings {
+        let kind = self.downloader_kind;
+        let custom = self.custom_options_text.trim();
+        Settings {
+            output_dir: path_or_none(&self.output_dir_text),
+            work_dir: path_or_none(&self.work_dir_text),
+            steamcmd_path: path_or_none(&self.steamcmd_text),
+            depotdownloader_path: path_or_none(&self.depotdownloader_text),
+            sevenzip_path: path_or_none(&self.sevenzip_text),
+            rar_path: path_or_none(&self.rar_text),
+            template: path_or_none(&self.template_text),
+            custom_compress_options: (!custom.is_empty()).then(|| custom.to_string()),
+            // A QR sign-in decides by itself; it is not a preference.
+            downloader: if self.login.uses_qr()
+                || kind == self.saved_settings.downloader.unwrap_or_default()
+            {
+                self.saved_settings.downloader
+            } else {
+                Some(kind)
+            },
+            ..self.settings.clone()
+        }
+    }
+
+    fn has_unsaved_settings(&self) -> bool {
+        self.edited_settings() != self.saved_settings
+    }
+
+    fn store_settings(&mut self) -> std::io::Result<()> {
+        self.settings.save(&self.paths)?;
+        self.saved_settings = self.settings.clone();
+        Ok(())
+    }
+
+    /// Saves a choice made outside the Settings page, and nothing else.
+    fn set_choice(&mut self, change: impl Fn(&mut Settings)) {
+        change(&mut self.settings);
+        change(&mut self.saved_settings);
+        if let Err(error) = self.saved_settings.save(&self.paths) {
+            self.error = Some(format!("Settings: {error}"));
+        }
+    }
+
+    /// Drops the engine forced by a QR session, back to the saved preference.
+    fn restore_engine_preference(&mut self) {
+        if !self.login.uses_qr() {
+            self.downloader_kind = self.saved_settings.downloader.unwrap_or_default();
+        }
+    }
+
     fn save_settings(&mut self) {
-        self.settings.output_dir = path_or_none(&self.output_dir_text);
-        self.settings.steamcmd_path = path_or_none(&self.steamcmd_text);
-        self.settings.depotdownloader_path = path_or_none(&self.depotdownloader_text);
-        self.settings.sevenzip_path = path_or_none(&self.sevenzip_text);
-        self.settings.rar_path = path_or_none(&self.rar_text);
-        self.settings.template = path_or_none(&self.template_text);
-        self.settings.custom_compress_options = if self.custom_options_text.trim().is_empty() {
-            None
-        } else {
-            Some(self.custom_options_text.trim().to_string())
-        };
+        let edited = self.edited_settings();
+        for (name, folder) in [
+            ("Output directory", &edited.output_dir),
+            ("Work directory", &edited.work_dir),
+        ] {
+            let Some(folder) = folder else { continue };
+            let problem = if folder.is_absolute() {
+                std::fs::create_dir_all(folder)
+                    .err()
+                    .map(|error| error.to_string())
+            } else {
+                Some("give the full path".to_string())
+            };
+            if let Some(problem) = problem {
+                self.error = Some(format!("{name} {}: {problem}", folder.display()));
+                return;
+            }
+        }
+        self.settings = edited;
         self.settings.ensure_key();
-        match self.settings.save(&self.paths) {
+        self.paths.work_dir.clone_from(&self.default_work_dir);
+        self.settings.apply(&mut self.paths);
+        match self.store_settings() {
             Ok(()) => self.status_message = Some("Settings saved.".to_string()),
             Err(error) => self.error = Some(format!("Settings: {error}")),
         }
+    }
+
+    fn discard_settings(&mut self) {
+        let saved = self.saved_settings.clone();
+        self.output_dir_text = path_text(saved.output_dir.as_ref());
+        self.work_dir_text = path_text(saved.work_dir.as_ref());
+        self.steamcmd_text = path_text(saved.steamcmd_path.as_ref());
+        self.depotdownloader_text = path_text(saved.depotdownloader_path.as_ref());
+        self.sevenzip_text = path_text(saved.sevenzip_path.as_ref());
+        self.rar_text = path_text(saved.rar_path.as_ref());
+        self.template_text = path_text(saved.template.as_ref());
+        self.custom_options_text = saved.custom_compress_options.clone().unwrap_or_default();
+        if !self.login.uses_qr() {
+            self.downloader_kind = saved.downloader.unwrap_or_default();
+        }
+        self.settings = saved;
+    }
+
+    fn pick_folder(&mut self, setting: FolderSetting) {
+        if self.folder_pick.is_some() {
+            return;
+        }
+        let current = match setting {
+            FolderSetting::Output => {
+                path_or_none(&self.output_dir_text).unwrap_or_else(|| self.output_dir())
+            }
+            FolderSetting::Work => {
+                path_or_none(&self.work_dir_text).unwrap_or_else(|| self.default_work_dir.clone())
+            }
+        };
+        let (sender, receiver) = mpsc::channel();
+        let pick = move || {
+            let dialog = rfd::FileDialog::new().set_directory(current);
+            let _ = sender.send(dialog.pick_folder());
+        };
+        // macOS only shows dialogs from the main thread. Elsewhere, waiting
+        // there would freeze the window.
+        if cfg!(target_os = "macos") {
+            pick();
+        } else {
+            std::thread::spawn(pick);
+        }
+        self.folder_pick = Some((setting, receiver));
+    }
+
+    fn poll_folder_pick(&mut self) {
+        let Some((setting, receiver)) = &self.folder_pick else {
+            return;
+        };
+        let picked = match receiver.try_recv() {
+            Ok(picked) => picked,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => None,
+        };
+        if let Some(folder) = picked {
+            let text = folder.to_string_lossy().into_owned();
+            match setting {
+                FolderSetting::Output => self.output_dir_text = text,
+                FolderSetting::Work => self.work_dir_text = text,
+            }
+        }
+        self.folder_pick = None;
     }
 
     fn save_login(&mut self) {
@@ -977,7 +1154,7 @@ impl SteamPressApp {
             return;
         }
         self.settings.ensure_key();
-        if let Err(error) = self.settings.save(&self.paths) {
+        if let Err(error) = self.store_settings() {
             self.error = Some(format!("Settings: {error}"));
             return;
         }
@@ -985,6 +1162,7 @@ impl SteamPressApp {
             let _ = CredentialStore::new(&self.paths).clear();
             self.login.password.clear();
             self.login.steam_guard_code.clear();
+            self.restore_engine_preference();
             self.status_message = Some("Anonymous mode: credentials removed.".to_string());
             return;
         }
@@ -998,7 +1176,10 @@ impl SteamPressApp {
             qr_session: self.login.uses_qr(),
         };
         match CredentialStore::new(&self.paths).save(&credentials, &self.settings.key) {
-            Ok(()) => self.status_message = Some("Credentials saved.".to_string()),
+            Ok(()) => {
+                self.status_message = Some("Credentials saved.".to_string());
+                self.restore_engine_preference();
+            }
             Err(error) => self.error = Some(error),
         }
     }
@@ -1066,6 +1247,7 @@ impl SteamPressApp {
                 self.login.password.clear();
                 self.login.steam_guard_code.clear();
                 self.login.qr_account = None;
+                self.restore_engine_preference();
                 self.status_message = Some("Credentials removed.".to_string());
             }
             Err(error) => self.error = Some(error.to_string()),
@@ -1162,11 +1344,6 @@ impl SteamPressApp {
             UiAction::StartQrLogin => self.start_qr_login(),
             UiAction::CancelQrLogin => self.qr_login = None,
             UiAction::SyncDepots => self.sync_depots(),
-            UiAction::OpenOutput => {
-                let output = self.output_dir();
-                let _ = std::fs::create_dir_all(&output);
-                let _ = tooling::open_folder(&output);
-            }
             UiAction::ImportGames => self.import_games(),
             UiAction::ExportGames => self.export_games(),
             UiAction::ImportWorkshop => self.import_workshop(),
@@ -1282,7 +1459,11 @@ impl SteamPressApp {
                         Tab::Settings,
                         icons::SETTINGS,
                         "Settings",
-                        "Tools and paths",
+                        if self.has_unsaved_settings() {
+                            "Unsaved changes"
+                        } else {
+                            "Tools and paths"
+                        },
                     ),
                 ];
                 for (tab, icon, label, hint) in items {
@@ -1335,7 +1516,9 @@ impl SteamPressApp {
                                 )
                                 .clicked()
                                 {
-                                    self.settings.dark_mode = !self.settings.dark_mode;
+                                    self.set_choice(|settings| {
+                                        settings.dark_mode = !settings.dark_mode
+                                    });
                                 }
                             });
                             if let Some(update) =
@@ -1710,27 +1893,7 @@ impl SteamPressApp {
                 });
                 ui.add_space(2.0);
                 if primary_button(ui, palette, icons::PLUS, "Add game", true).clicked() {
-                    let appid = self.game_form.appid.trim();
-                    if appid.parse::<u64>().map(|value| value > 0).unwrap_or(false) {
-                        let job = GameJob::new(self.game_form.platform, appid).with_branch(
-                            self.game_form.branch.clone(),
-                            self.game_form.branch_password.clone(),
-                        );
-                        if self.game_queue.push(job) {
-                            self.game_form.appid.clear();
-                            self.game_form.branch_password.clear();
-                            self.game_search.clear();
-                            self.game_search_results.clear();
-                            self.game_search_error = None;
-                            self.error = None;
-                            self.status_message = Some("Game added to the queue.".to_string());
-                            self.persist_queues();
-                        } else {
-                            self.error = Some("That job is already queued.".to_string());
-                        }
-                    } else {
-                        self.error = Some("Enter a valid numeric App ID.".to_string());
-                    }
+                    self.add_game();
                 }
             });
         });
@@ -2084,9 +2247,11 @@ impl SteamPressApp {
             self.status_message = Some("History cleared.".to_string());
         }
         if let Some(job) = retry_game {
+            let platform = job.platform;
             if self.game_queue.push(job) {
                 self.tab = Tab::Library;
                 self.persist_queues();
+                self.remember_platform(platform);
                 self.status_message = Some("Job queued again.".to_string());
             }
         }
@@ -2200,6 +2365,9 @@ impl SteamPressApp {
 
     fn settings_page(&mut self, ui: &mut egui::Ui, palette: &Palette) -> Option<UiAction> {
         let mut action = None;
+        let unsaved = self.has_unsaved_settings();
+        let mut discard = false;
+        let mut pick = None;
         let mut check_update = false;
         let mut install_update = false;
         ui.horizontal(|ui| {
@@ -2212,8 +2380,16 @@ impl SteamPressApp {
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if primary_button(ui, palette, icons::SAVE, "Save settings", true).clicked() {
+                if primary_button(ui, palette, icons::SAVE, "Save settings", unsaved).clicked() {
                     action = Some(UiAction::SaveSettings);
+                }
+                if unsaved {
+                    discard = secondary_button(ui, palette, icons::X, "Discard").clicked();
+                    ui.label(
+                        egui::RichText::new("Unsaved changes")
+                            .size(12.0)
+                            .color(palette.warning),
+                    );
                 }
             });
         });
@@ -2285,15 +2461,43 @@ impl SteamPressApp {
                     "Leave a field empty to use PATH discovery.",
                 );
                 ui.add_space(12.0);
-                ui.label(field_label(palette, "Output directory"));
-                ui.horizontal(|ui| {
+                let default_output = self.paths.output_dir.display().to_string();
+                let default_work = self.default_work_dir.display().to_string();
+                for (label, help, text, default, setting) in [
+                    (
+                        "Output directory",
+                        "Where the archives go",
+                        &mut self.output_dir_text,
+                        default_output,
+                        FolderSetting::Output,
+                    ),
+                    (
+                        "Work directory",
+                        "Where games are downloaded and unpacked. Needs room for a whole game.",
+                        &mut self.work_dir_text,
+                        default_work,
+                        FolderSetting::Work,
+                    ),
+                ] {
+                    ui.label(field_label(palette, label)).on_hover_text(help);
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.output_dir_text).desired_width(300.0),
+                        egui::TextEdit::singleline(text)
+                            .hint_text(default.as_str())
+                            .desired_width(f32::INFINITY),
                     );
-                    if secondary_button(ui, palette, icons::FOLDER, "Open").clicked() {
-                        action = Some(UiAction::OpenOutput);
-                    }
-                });
+                    ui.horizontal(|ui| {
+                        if small_labeled_button(ui, palette, icons::SEARCH, "Browse").clicked() {
+                            pick = Some(setting);
+                        }
+                        if small_labeled_button(ui, palette, icons::FOLDER, "Open").clicked() {
+                            let folder = path_or_none(text).unwrap_or_else(|| default.into());
+                            if let Err(error) = tooling::open_folder(&folder) {
+                                self.error = Some(format!("{}: {error}", folder.display()));
+                            }
+                        }
+                    });
+                    ui.add_space(10.0);
+                }
                 ui.add_space(10.0);
                 ui.label(field_label(palette, "SteamCMD"));
                 ui.add(
@@ -2559,6 +2763,12 @@ impl SteamPressApp {
         if install_update {
             self.start_update_install(ui.ctx());
         }
+        if discard {
+            self.discard_settings();
+        }
+        if let Some(setting) = pick {
+            self.pick_folder(setting);
+        }
 
         action
     }
@@ -2583,6 +2793,7 @@ impl SteamPressApp {
         self.poll_game_search();
         self.poll_qr_login();
         self.poll_update(context);
+        self.poll_folder_pick();
         if !self.update_started {
             self.update_started = true;
             self.start_update_check(context);
@@ -2650,6 +2861,7 @@ impl SteamPressApp {
             || self.qr_login.is_some()
             || self.update.checking
             || self.update.installing
+            || self.folder_pick.is_some()
         {
             context.request_repaint_after(Duration::from_millis(120));
         }
@@ -3368,6 +3580,80 @@ mod tests {
             app.draw(context);
         });
         assert!(app.update.available.is_some());
+    }
+
+    #[test]
+    fn unsaved_settings_are_noticed_until_saved_or_discarded() {
+        let mut app = test_app("settings-unsaved");
+        assert!(!app.has_unsaved_settings());
+        let default_work = app.paths.work_dir.clone();
+        let chosen = app.paths.config_dir.join("chosen");
+        app.work_dir_text = chosen.display().to_string();
+        app.downloader_kind = DownloaderKind::DepotDownloader;
+        assert!(app.has_unsaved_settings());
+        app.discard_settings();
+        assert!(!app.has_unsaved_settings());
+        assert_eq!(app.downloader_kind, DownloaderKind::SteamCmd);
+
+        app.work_dir_text = "relative".to_string();
+        app.save_settings();
+        assert!(app.error.take().is_some() && app.has_unsaved_settings());
+
+        app.work_dir_text = chosen.display().to_string();
+        app.downloader_kind = DownloaderKind::DepotDownloader;
+        app.save_settings();
+        assert!(!app.has_unsaved_settings());
+        assert_eq!(app.paths.work_dir, chosen);
+        let loaded = Settings::load(&app.paths);
+        assert_eq!(loaded.downloader, Some(DownloaderKind::DepotDownloader));
+        // Other choices do not save what is being edited.
+        app.settings.uploader = "someone".to_string();
+        app.set_choice(|settings| settings.dark_mode = false);
+        assert!(app.has_unsaved_settings());
+        let loaded = Settings::load(&app.paths);
+        assert!(!loaded.dark_mode && loaded.uploader.is_empty());
+        app.work_dir_text.clear();
+        app.save_settings();
+        assert_eq!(app.paths.work_dir, default_work);
+    }
+
+    #[test]
+    fn removing_a_qr_login_restores_the_saved_engine_without_unsaved_changes() {
+        let mut app = test_app("qr-engine");
+        app.login.username = "someone".to_string();
+        app.login.qr_account = Some("someone".to_string());
+        app.downloader_kind = DownloaderKind::DepotDownloader;
+        assert!(!app.has_unsaved_settings());
+        app.delete_login();
+        assert_eq!(app.downloader_kind, DownloaderKind::SteamCmd);
+        assert!(!app.has_unsaved_settings());
+    }
+
+    #[test]
+    fn remembers_the_last_engine_and_platform_for_the_next_launch() {
+        let mut app = test_app("settings-memory");
+        let chosen = app.paths.config_dir.join("chosen-work");
+        app.work_dir_text = chosen.display().to_string();
+        app.downloader_kind = DownloaderKind::DepotDownloader;
+        app.save_settings();
+        assert!(!app.has_unsaved_settings());
+        app.game_form.appid = "2379780".to_string();
+        app.game_form.platform = Platform::Win64;
+        app.add_game();
+        assert_eq!(app.game_queue.len(), 1);
+        assert!(!app.has_unsaved_settings());
+        let loaded = Settings::load(&app.paths);
+        assert_eq!(loaded.downloader, Some(DownloaderKind::DepotDownloader));
+        assert_eq!(loaded.last_platform, Some(Platform::Win64));
+        let relaunched = SteamPressApp::assemble(
+            app.paths.clone(),
+            loaded,
+            DepotNames::default(),
+            LoginForm::default(),
+        );
+        assert_eq!(relaunched.downloader_kind, DownloaderKind::DepotDownloader);
+        assert_eq!(relaunched.game_form.platform, Platform::Win64);
+        assert_eq!(relaunched.paths.work_dir, chosen);
     }
 
     #[test]

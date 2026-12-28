@@ -698,10 +698,12 @@ fn pack(cli: &Cli, args: &PackArgs) -> Result<ExitCode, String> {
         return Err("no jobs: provide --appid or --queue".to_string());
     }
 
+    let downloader_kind =
+        support::engine(&credentials, &settings, args.downloader.map(Into::into))?;
     let options = PackOptions {
         settings,
         paths,
-        downloader_kind: credentials.engine(args.downloader.map(Into::into))?,
+        downloader_kind,
         dry_run: args.dry_run,
         fresh: args.fresh,
         credentials,
@@ -987,10 +989,12 @@ fn workshop(cli: &Cli, action: &WorkshopAction) -> Result<ExitCode, String> {
                 return Err("no items: provide --queue".to_string());
             }
 
+            let downloader_kind =
+                support::engine(&credentials, &settings, downloader.map(Into::into))?;
             let options = PackOptions {
                 settings,
                 paths,
-                downloader_kind: credentials.engine(downloader.map(Into::into))?,
+                downloader_kind,
                 dry_run: false,
                 fresh: false,
                 credentials,

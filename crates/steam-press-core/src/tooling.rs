@@ -1,5 +1,6 @@
 //! External tool discovery and small platform helpers.
 
+use crate::events::CancellationToken;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -140,9 +141,82 @@ pub fn open_folder(path: &Path) -> std::io::Result<()> {
     command.spawn().map(|_| ())
 }
 
+/// Moves a directory to a path that does not exist yet, even on another drive.
+/// The target only appears once it is complete.
+pub(crate) fn move_directory(
+    source: &Path,
+    target: &Path,
+    cancel: &CancellationToken,
+) -> io::Result<()> {
+    match fs::rename(source, target) {
+        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {}
+        result => return result,
+    }
+    let mut partial = target.as_os_str().to_owned();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+    if partial.exists() {
+        fs::remove_dir_all(&partial)?;
+    }
+    copy_directory(source, &partial, cancel)
+        .and_then(|()| fs::rename(&partial, target))
+        .inspect_err(|_| {
+            let _ = fs::remove_dir_all(&partial);
+        })?;
+    // The copy is complete: a leftover in the work directory is harmless.
+    let _ = fs::remove_dir_all(source);
+    Ok(())
+}
+
+fn copy_directory(source: &Path, target: &Path, cancel: &CancellationToken) -> io::Result<()> {
+    fs::create_dir(target)?;
+    for entry in fs::read_dir(source)? {
+        if cancel.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let entry = entry?;
+        let destination = target.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy_directory(&entry.path(), &destination, cancel)?;
+        } else if kind.is_symlink() {
+            crate::verify::make_link(
+                &fs::read_link(entry.path())?.to_string_lossy(),
+                &destination,
+            )?;
+        } else {
+            fs::copy(entry.path(), destination)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn copies_a_directory_as_it_is() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = crate::test_support::temp_dir("copy");
+        let source = root.join("a");
+        fs::create_dir_all(source.join("bin")).unwrap();
+        fs::write(source.join("bin/run"), b"x").unwrap();
+        fs::set_permissions(source.join("bin/run"), fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("bin/run", source.join("link")).unwrap();
+        let cancel = CancellationToken::new();
+        copy_directory(&source, &root.join("b"), &cancel).unwrap();
+        let mode = fs::metadata(root.join("b/bin/run")).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o755);
+        let link = fs::read_link(root.join("b/link")).unwrap();
+        assert_eq!(link, Path::new("bin/run"));
+
+        move_directory(&source, &root.join("c"), &cancel).unwrap();
+        assert!(root.join("c/bin/run").is_file() && !source.exists());
+        cancel.cancel();
+        assert!(copy_directory(&root.join("c"), &root.join("d"), &cancel).is_err());
+    }
 
     #[cfg(unix)]
     #[test]

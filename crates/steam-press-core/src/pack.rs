@@ -12,6 +12,7 @@ use crate::naming;
 use crate::queue::GameJob;
 use crate::steam::{self, DepotEntry, StoreInfo};
 use crate::template::{self, TemplateData, TemplateDepot};
+use crate::tooling;
 use crate::verify::{self, Inventory, VerifyError};
 use chrono::{DateTime, Utc};
 use fs2::available_space;
@@ -833,7 +834,12 @@ pub(crate) fn compress_directory(
         if target.exists() {
             fs::remove_dir_all(&target).map_err(|error| PipelineError::Io(error.to_string()))?;
         }
-        fs::rename(source_dir, &target).map_err(|error| PipelineError::Io(error.to_string()))?;
+        if let Err(error) = tooling::move_directory(source_dir, &target, cancel) {
+            if cancel.is_cancelled() {
+                return Ok(CompressOutcome::Cancelled);
+            }
+            return Err(PipelineError::Io(error.to_string()));
+        }
         return Ok(CompressOutcome::Done(target));
     }
 

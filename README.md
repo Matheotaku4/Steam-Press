@@ -161,13 +161,16 @@ updates automatically and can install them from the Settings page.
 
 - Config: `$XDG_CONFIG_HOME/steam-press/` (`settings.ini`, `depots.ini`, queues, templates).
 - Data: `$XDG_DATA_HOME/steam-press/`.
-- Work directory: `~/SteamPress/`, output in `~/SteamPress/Completed`.
+- Work directory: `~/SteamPress/`, or the one chosen in Settings (`workdir`); output in
+  `~/SteamPress/Completed`.
 - `STEAM_PRESS_HOME` overrides the whole layout.
 
 `settings.ini` keeps SuperSteamPacker's `[SSP]` keys (`compressor`, `customcompressoption`,
 `skipcompression`, `darkmode`, `uploadcrewmode`, `rinruusername`, `filehost`) and adds
 `verifyarchives` (test every archive after compression), `diskmarginmb` (free-space margin
 kept during the preflight) and `formatversion` (persisted format, currently `1`).
+It also stores `workdir`, `downloader` and `lastplatform` (last engine and platform chosen
+in the desktop app).
 
 ## Documentation
 
