@@ -38,3 +38,10 @@ with an English overview and French guide).
 A release is produced by the GitHub Actions `Release` workflow when the
 workspace version has no matching `v*` release. Tags and assets are generated
 from the version in `crates/steam-press-core/Cargo.toml`.
+
+## Commit authorship
+
+Only people author commits. The maintainer commits as
+`Matheotaku4 <matheobeucler1@gmail.com>`; any other contributor commits under
+their own name and email. Never credit an AI tool as author, co-author or
+contributor: do not add AI `Co-Authored-By` or generated-by trailers.
