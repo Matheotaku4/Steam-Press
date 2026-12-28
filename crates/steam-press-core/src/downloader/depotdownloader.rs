@@ -2,12 +2,12 @@
 
 use super::process::{run_streaming_with_input, CommandOutput};
 use super::{
-    DownloadError, DownloadReport, DownloadRequest, Downloader, DownloaderKind, ToolStatus,
-    WorkshopReport, WorkshopRequest,
+    stage_into_library, DownloadError, DownloadReport, DownloadRequest, Downloader, DownloaderKind,
+    ToolStatus, WorkshopReport, WorkshopRequest,
 };
 use crate::config::Settings;
 use crate::events::{CancellationToken, EventSink, PackEvent};
-use crate::{naming, tooling};
+use crate::{tooling, verify};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -73,6 +73,7 @@ impl Downloader for DepotDownloader {
         let binary = self.locate()?;
         fs::create_dir_all(&request.work_dir)
             .map_err(|error| DownloadError::Failed(format!("work directory: {error}")))?;
+        reset_depotcache(&request.work_dir)?;
 
         let args = build_args(request);
         sink.emit(PackEvent::Log(format!(
@@ -150,56 +151,34 @@ impl Downloader for DepotDownloader {
     }
 }
 
-/// DepotDownloader writes the files at the root of `-dir`, unlike SteamCMD's
-/// `steamapps` layout. Move them into `steamapps/common/<installdir>` and drop
-/// the sidecar metadata so the normalizer can produce a Steam library.
+/// Moves the game into the library layout and keeps the depot manifests, which
+/// are needed to verify the files, in `depotcache` like Steam does.
 fn stage_download(request: &DownloadRequest) -> Result<PathBuf, DownloadError> {
-    let Some(raw_install_dir) = request.install_dir.as_deref() else {
-        return Ok(request.work_dir.clone());
+    let steamapps = stage_into_library(request)?;
+    let error = |error: std::io::Error| {
+        DownloadError::Failed(format!("reading DepotDownloader metadata: {error}"))
     };
-    let install_dir = naming::sanitize_install_dir(raw_install_dir);
-    if install_dir.is_empty() {
-        return Ok(request.work_dir.clone());
-    }
-
-    let steamapps = request.work_dir.join("steamapps");
-    let common = steamapps.join("common").join(&install_dir);
-    fs::create_dir_all(&common)
-        .map_err(|error| DownloadError::Failed(format!("content directory: {error}")))?;
-
-    let entries = fs::read_dir(&request.work_dir)
-        .map_err(|error| DownloadError::Failed(format!("content directory: {error}")))?;
-    for entry in entries {
-        let entry =
-            entry.map_err(|error| DownloadError::Failed(format!("content directory: {error}")))?;
-        let name = entry.file_name();
-        if name == "steamapps" || name == ".DepotDownloader" {
-            continue;
-        }
-        let destination = common.join(&name);
-        if destination.exists() {
-            if destination.is_dir() {
-                fs::remove_dir_all(&destination).map_err(|error| {
-                    DownloadError::Failed(format!("staging downloaded content: {error}"))
-                })?;
-            } else {
-                fs::remove_file(&destination).map_err(|error| {
-                    DownloadError::Failed(format!("staging downloaded content: {error}"))
-                })?;
-            }
-        }
-        fs::rename(entry.path(), &destination).map_err(|error| {
-            DownloadError::Failed(format!("staging downloaded content: {error}"))
-        })?;
-    }
-
     let metadata = request.work_dir.join(".DepotDownloader");
     if metadata.is_dir() {
-        fs::remove_dir_all(&metadata).map_err(|error| {
-            DownloadError::Failed(format!("removing DepotDownloader metadata: {error}"))
-        })?;
+        let depotcache = request.work_dir.join("depotcache");
+        fs::create_dir_all(&depotcache).map_err(error)?;
+        for (depot_id, manifest_id) in verify::manifests_in(&metadata).map_err(error)? {
+            let name = verify::manifest_file_name(&depot_id, &manifest_id);
+            fs::copy(metadata.join(&name), depotcache.join(&name)).map_err(error)?;
+        }
+        fs::remove_dir_all(&metadata).map_err(error)?;
     }
     Ok(steamapps)
+}
+
+/// Manifests left by an interrupted attempt must not describe the new download.
+fn reset_depotcache(work_dir: &std::path::Path) -> Result<(), DownloadError> {
+    match fs::remove_dir_all(work_dir.join("depotcache")) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(DownloadError::Failed(format!("old manifests: {error}")))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Builds sidecar arguments. The password never appears here: it would be
@@ -207,12 +186,20 @@ fn stage_download(request: &DownloadRequest) -> Result<PathBuf, DownloadError> {
 pub fn build_args(request: &DownloadRequest) -> Vec<String> {
     let mut args = vec!["-app".to_string(), request.appid.trim().to_string()];
 
-    for depot in &request.depots {
+    // DepotDownloader only reads the first occurrence of an option: several
+    // depots must follow a single `-depot`. It also wants one manifest per
+    // depot, or none at all.
+    if !request.depots.is_empty() {
         args.push("-depot".to_string());
-        args.push(depot.depot_id.clone());
-        if let Some(manifest) = &depot.manifest_id {
+        args.extend(request.depots.iter().map(|depot| depot.depot_id.clone()));
+        let manifests: Option<Vec<String>> = request
+            .depots
+            .iter()
+            .map(|depot| depot.manifest_id.clone())
+            .collect();
+        if let Some(manifests) = manifests {
             args.push("-manifest".to_string());
-            args.push(manifest.clone());
+            args.extend(manifests);
         }
     }
 
@@ -232,6 +219,10 @@ pub fn build_args(request: &DownloadRequest) -> Vec<String> {
 
     args.push("-os".to_string());
     args.push(request.platform.depotdownloader_os().to_string());
+    if let Some(bitness) = request.platform.bitness() {
+        args.push("-osarch".to_string());
+        args.push(bitness.to_string());
+    }
     args.push("-dir".to_string());
     args.push(request.work_dir.to_string_lossy().into_owned());
 
@@ -470,7 +461,7 @@ mod tests {
             },
             DepotSelector {
                 depot_id: "228989".into(),
-                manifest_id: None,
+                manifest_id: Some("222".into()),
             },
         ];
 
@@ -481,14 +472,17 @@ mod tests {
         };
 
         assert!(has_pair("-app", "2379780"));
-        assert!(has_pair("-depot", "2379781"));
-        assert!(has_pair("-manifest", "111"));
-        assert!(has_pair("-depot", "228989"));
+        let joined = args.join(" ");
+        assert!(joined.contains("-depot 2379781 228989 -manifest 111 222 "));
+        assert!(has_pair("-osarch", "64"));
         assert!(has_pair("-branch", "beta"));
         assert!(has_pair("-branchpassword", "pw2"));
         assert!(has_pair("-os", "linux"));
         assert!(has_pair("-dir", "/tmp/dl"));
         assert!(args.contains(&"-validate".to_string()));
-        assert!(!args.join(" ").contains("secret"));
+        assert!(!joined.contains("secret"));
+
+        request.depots[1].manifest_id = None;
+        assert!(!build_args(&request).contains(&"-manifest".to_string()));
     }
 }

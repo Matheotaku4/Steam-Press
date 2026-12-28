@@ -208,18 +208,20 @@ pub struct PackArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct ImportArgs {
-    /// Directory containing the installed game files.
+    /// Installed game folder in a Steam library (steamapps/common/<game>).
     pub path: PathBuf,
     #[arg(long)]
     pub appid: String,
     #[arg(long, default_value = "public")]
     pub branch: String,
-    #[arg(long, value_enum, default_value = "lin64")]
-    pub os: OsArg,
+    /// Platform of the build; detected from its executables by default.
+    #[arg(long, value_enum)]
+    pub os: Option<OsArg>,
     #[arg(long)]
     pub name: Option<String>,
-    #[arg(long)]
-    pub install_dir: Option<String>,
+    /// Additional directory holding depot manifests (repeatable).
+    #[arg(long, value_name = "DIR")]
+    pub depotcache: Vec<PathBuf>,
     #[arg(long)]
     pub compressor: Option<String>,
     #[arg(long)]

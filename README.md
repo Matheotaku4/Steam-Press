@@ -27,13 +27,15 @@ updater installs automatically on Linux and macOS and points Windows users at th
 - Depot names synchronized from
   [SteamDepotNames](https://github.com/Masquerade64/SteamDepotNames).
 - Cancellation during download or compression; partial archives are kept.
+- Verification of every file against the size and SHA-1 in Steam's depot manifests, before
+  compression.
 - Archive verification after compression (`verify_archives`), plus `sha256sum`-compatible
   checksum manifests for every packed archive.
 - Disk-space preflight before downloading, resumable work directories with checkpoints, and a
   `--fresh` option to discard them.
 - Shared Steamworks redistributables (`shareddepots`) are downloaded and get their own
   `appmanifest_228980.acf`.
-- Import an existing local installation (`import`) or compare two builds (`diff`) and build an
+- Import an installed game (`import`), keeping only unmodified official files, or compare two builds (`diff`) and build an
   update archive with added and modified files plus a `deleted_files.txt` manifest.
 - Global `--json` output for doctor, search, info, login, queue, workshop, depots, pack,
   template, import and diff.
@@ -118,7 +120,7 @@ steam-press pack --appid 2379780 --os lin64 --downloader steamcmd
 steam-press pack --appid 2379780 --os lin64 --fresh
 
 # Import an existing installation and produce the usual archive.
-steam-press import /games/MyGame --appid 2379780 --os lin64 --compressor 7z
+steam-press import ~/.local/share/Steam/steamapps/common/MyGame --appid 2379780 --compressor 7z
 
 # Compare two builds or write an update archive in the output directory.
 steam-press diff ./build-a ./build-b

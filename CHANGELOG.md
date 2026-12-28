@@ -4,6 +4,39 @@ All notable changes are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Every file is checked against the size and SHA-1 in Steam's depot manifests
+  before it is archived. Missing, modified or unexpected files, depots of
+  another build and executables of another platform stop the job. The manifests
+  used are stored in the archive under `depotcache/`.
+- `import` detects the platform when `--os` is omitted, accepts `--depotcache`,
+  and reports `verifiedFiles` and `skippedFiles` in its JSON output.
+
+### Changed
+
+- `import` needs a game folder inside a Steam library. It uses the installed
+  build, branch and depots instead of the current ones, copies only official
+  files, and refuses modified files or an unfinished update.
+- `import --install-dir` is gone: the folder name comes from Steam.
+
+### Fixed
+
+- SteamCMD writes the game at the root of its install directory, so archives
+  made with it contained no game files. They are now moved to
+  `steamapps/common/<installdir>`.
+- SteamCMD runs no longer fail because of errors that earlier runs left in
+  Steam's logs.
+- DepotDownloader received one `-depot` option per depot but only reads the
+  first, so games with several depots were incomplete. It now selects the
+  depots itself, for the requested architecture.
+- Generated app manifests list the depots that were downloaded, not those of
+  every platform, and no longer claim that missing redistributables are installed.
+- Install folders keep their published name, including apostrophes.
+- 7-Zip archives store symbolic links as links.
+
 ## [1.0.5] - 2026-11-22
 
 ### Fixed

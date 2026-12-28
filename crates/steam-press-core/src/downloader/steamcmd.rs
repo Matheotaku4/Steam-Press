@@ -2,12 +2,13 @@
 
 use super::process::run_streaming;
 use super::{
-    DownloadError, DownloadReport, DownloadRequest, Downloader, DownloaderKind, ToolStatus,
-    WorkshopReport, WorkshopRequest,
+    stage_into_library, DownloadError, DownloadReport, DownloadRequest, Downloader, DownloaderKind,
+    ToolStatus, WorkshopReport, WorkshopRequest,
 };
+use crate::acf;
 use crate::config::Settings;
 use crate::events::{CancellationToken, EventSink, PackEvent};
-use crate::tooling;
+use crate::{tooling, verify};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -141,7 +142,11 @@ impl Downloader for SteamCmd {
             return Err(error);
         }
 
+        let steamapps = stage_into_library(request)?;
         let manifest = steamapps.join(format!("appmanifest_{}.acf", request.appid));
+        if manifest.is_file() {
+            collect_manifests(&manifest, &log_dir, &request.work_dir)?;
+        }
         Ok(DownloadReport {
             content_dir: steamapps,
             app_manifest: if manifest.is_file() {
@@ -334,6 +339,35 @@ fn reset_download_state(root: &Path) {
     }
 }
 
+/// SteamCMD keeps depot manifests in its own `depotcache`, next to its logs.
+/// Copies the ones of this download; a missing one is reported when the files
+/// are verified.
+fn collect_manifests(
+    app_manifest: &Path,
+    log_dir: &Path,
+    work_dir: &Path,
+) -> Result<(), DownloadError> {
+    let error = |error: String| DownloadError::Failed(format!("depot manifests: {error}"));
+    let mut caches = Vec::new();
+    if let Some(root) = log_dir.parent() {
+        caches.push(root.join("depotcache"));
+    }
+    caches.extend(verify::steam_depotcaches());
+    let target = work_dir.join("depotcache");
+    fs::create_dir_all(&target).map_err(|e| error(e.to_string()))?;
+    for depot in acf::read_manifest(app_manifest)
+        .map_err(error)?
+        .installed_depots
+    {
+        let name = verify::manifest_file_name(&depot.depot_id, &depot.manifest);
+        let source = caches.iter().map(|cache| cache.join(&name));
+        if let Some(source) = source.into_iter().find(|path| path.is_file()) {
+            fs::copy(source, target.join(&name)).map_err(|e| error(e.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
 /// SteamCMD writes its logs to the directory it prints at startup. On Linux
 /// that is `$HOME/Steam/logs`, not the working directory, so parsing the line
 /// is more reliable than assuming `work_dir/logs`.
@@ -388,7 +422,7 @@ impl LogSnapshot {
         let mut files = Vec::new();
         for dir in log_candidates(binary, work_dir) {
             for name in LOG_FILES {
-                let path = dir.join(name);
+                let path = real_path(&dir.join(name));
                 let state = file_state(&path);
                 files.push((path, state));
             }
@@ -396,12 +430,16 @@ impl LogSnapshot {
         Self { started, files }
     }
 
-    fn written_since(&self, path: &Path) -> bool {
-        let before = self
-            .files
+    fn before(&self, path: &Path) -> Option<Option<FileState>> {
+        let path = real_path(path);
+        self.files
             .iter()
-            .find(|(candidate, _)| candidate == path)
-            .map(|(_, state)| *state);
+            .find(|(candidate, _)| *candidate == path)
+            .map(|(_, state)| *state)
+    }
+
+    fn written_since(&self, path: &Path) -> bool {
+        let before = self.before(path);
         let after = file_state(path);
         match (before, after) {
             (Some(Some(before)), Some(after)) => before != after,
@@ -418,6 +456,15 @@ impl LogSnapshot {
     }
 }
 
+/// Steam's directories are often reached through links such as `~/.steam/steam`.
+fn real_path(path: &Path) -> PathBuf {
+    let parent = path.parent().and_then(|dir| fs::canonicalize(dir).ok());
+    match (parent, path.file_name()) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
 fn log_candidates(binary: &Path, work_dir: &Path) -> Vec<PathBuf> {
     let mut dirs = vec![work_dir.join("logs")];
     if let Some(parent) = binary.parent() {
@@ -427,6 +474,7 @@ fn log_candidates(binary: &Path, work_dir: &Path) -> Vec<PathBuf> {
         let home = PathBuf::from(home);
         dirs.push(home.join("Steam").join("logs"));
         dirs.push(home.join(".steam").join("steam").join("logs"));
+        dirs.push(home.join(".local/share/Steam/logs"));
         dirs.push(home.join("Library/Application Support/Steam/logs"));
     }
     dirs.sort();
@@ -434,12 +482,23 @@ fn log_candidates(binary: &Path, work_dir: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+/// Text this run added to a log. Steam appends to the same logs for months, so
+/// earlier lines, such as an old login failure, must not be read again.
 fn read_written(path: &Path, snapshot: &LogSnapshot) -> String {
-    if snapshot.written_since(path) {
-        fs::read_to_string(path).unwrap_or_default()
-    } else {
-        String::new()
+    if !snapshot.written_since(path) {
+        return String::new();
     }
+    let Ok(content) = fs::read(path) else {
+        return String::new();
+    };
+    let old = snapshot
+        .before(path)
+        .flatten()
+        .and_then(|state| usize::try_from(state.len).ok())
+        // A shorter file was rotated: all of it is new.
+        .filter(|old| *old <= content.len())
+        .unwrap_or(0);
+    String::from_utf8_lossy(&content[old..]).into_owned()
 }
 
 fn read_logs(dir: &Path, snapshot: &LogSnapshot) -> (String, String) {
@@ -551,6 +610,27 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn reads_only_the_lines_added_by_this_run() {
+        use std::io::Write;
+
+        let dir = crate::test_support::temp_dir("steamcmd-appended-log");
+        let logs = dir.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let log = logs.join("connection_log.txt");
+        fs::write(&log, "Invalid Password\n").unwrap();
+        let snapshot = LogSnapshot::capture(&dir.join("steamcmd.sh"), &dir);
+        assert_eq!(read_written(&log, &snapshot), "");
+
+        let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
+        file.write_all(b"Logged On\n").unwrap();
+        assert_eq!(read_written(&log, &snapshot), "Logged On\n");
+
+        fs::write(&log, "rotated\n").unwrap();
+        assert_eq!(read_written(&log, &snapshot), "rotated\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn passes_the_steam_guard_code_to_the_script() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -576,6 +656,7 @@ mod tests {
         );
         request.steam_guard_code = Some("ABCDE".into());
         let mut downloader = SteamCmd::new(Some(binary));
+        request.install_dir = Some("Game".to_string());
         let report = downloader
             .download(&request, &EventSink::noop())
             .expect("the guard code should be accepted");
@@ -686,7 +767,7 @@ mod tests {
         .unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let request = DownloadRequest::for_job(
+        let mut request = DownloadRequest::for_job(
             GameJob::new(Platform::Linux64, "2379780"),
             Credentials {
                 username: "alice".into(),
@@ -694,6 +775,7 @@ mod tests {
             },
             &dir,
         );
+        request.install_dir = Some("Game".to_string());
         let mut downloader = SteamCmd::new(Some(binary));
         assert!(
             downloader.download(&request, &EventSink::noop()).is_ok(),

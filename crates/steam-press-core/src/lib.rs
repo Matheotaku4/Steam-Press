@@ -9,6 +9,7 @@ pub mod archive;
 pub mod compressor;
 pub mod config;
 pub mod credentials;
+pub mod depot_manifest;
 pub mod depots;
 pub mod diff;
 pub mod downloader;
@@ -24,6 +25,7 @@ pub mod template;
 pub mod test_support;
 pub mod tooling;
 pub mod vdf;
+pub mod verify;
 pub mod workshop;
 
 pub use compressor::Compressor;

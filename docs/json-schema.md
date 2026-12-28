@@ -42,7 +42,7 @@ produisent pas d'objet JSON, même avec `--json`.
 | `depots list` | `count`, `depots[]` |
 | `pack` | `jobs[]` (`job`, `status`, `error`, `output`, `infoFiles`, `buildId`, `durationMs`, `depots[]`) |
 | `template render` | `rendered` |
-| `import` | `job`, `status`, `output`, `manifest`, `copiedBytes`, `durationMs` |
+| `import` | `job`, `status`, `output`, `manifest`, `copiedBytes`, `verifiedFiles`, `skippedFiles`, `durationMs` |
 | `diff` | `stem`, `report` (`added`, `modified`, `removed`, `unchanged`), `reportPath`, `output` |
 
 `toolVersions` contient `sevenzip`, `rar`, `depotdownloader` et `steamcmd` ;

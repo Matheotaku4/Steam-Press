@@ -187,6 +187,8 @@ fn import_json(outcome: &ImportOutcome) -> serde_json::Value {
         "output": outcome.output.as_ref().map(|path| path.display().to_string()),
         "manifest": outcome.manifest.as_ref().map(|path| path.display().to_string()),
         "copiedBytes": outcome.copied_bytes,
+        "verifiedFiles": outcome.verified_files,
+        "skippedFiles": outcome.skipped_files,
         "durationMs": outcome.duration.as_millis(),
     })
 }
@@ -757,10 +759,10 @@ fn import(cli: &Cli, args: &ImportArgs) -> Result<ExitCode, String> {
         source: args.path.clone(),
         appid: args.appid.clone(),
         branch: args.branch.clone(),
-        platform: Platform::from(args.os),
+        platform: args.os.map(Platform::from),
         name: args.name.clone(),
-        install_dir: args.install_dir.clone(),
         fresh: args.fresh,
+        depotcaches: args.depotcache.clone(),
         depot_names: support::depot_names(&support::paths(cli)),
     };
     let outcome = import::import_local(&options, sink).map_err(|error| error.to_string())?;
@@ -1355,6 +1357,8 @@ mod tests {
                 "/out/Balatro.7z/steamapps/appmanifest_2379780.acf",
             )),
             copied_bytes: 4096,
+            verified_files: 12,
+            skipped_files: 3,
             duration: std::time::Duration::from_millis(250),
         };
         assert_eq!(
@@ -1367,6 +1371,8 @@ mod tests {
                 "output": "/out/Balatro.7z",
                 "manifest": "/out/Balatro.7z/steamapps/appmanifest_2379780.acf",
                 "copiedBytes": 4096,
+                "verifiedFiles": 12,
+                "skippedFiles": 3,
                 "durationMs": 250
             })
         );

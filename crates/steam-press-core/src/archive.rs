@@ -17,6 +17,8 @@ impl Compressor {
                 "a".to_string(),
                 "-mx9".to_string(),
                 "-sdel".to_string(),
+                // Store symbolic links as links instead of copying their target.
+                "-snl".to_string(),
                 format!("-p{password}"),
                 "-mhe=on".to_string(),
                 "-v5g".to_string(),

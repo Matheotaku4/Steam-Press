@@ -13,6 +13,7 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 chrono = { version = "0.4", features = ["serde"] }
 aes-gcm = "0.10"
 base64 = "0.22"
+sha1 = "0.10"
 sha2 = "0.10"
 rand = "0.8"
 fs2 = "0.4"

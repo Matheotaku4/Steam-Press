@@ -5,14 +5,14 @@ use crate::archive;
 use crate::config::{Paths, Settings};
 use crate::depots::DepotNames;
 use crate::downloader::{
-    self, process, Credentials, DepotSelector, DownloadError, DownloadReport, DownloadRequest,
-    DownloaderKind,
+    self, process, Credentials, DownloadError, DownloadReport, DownloadRequest, DownloaderKind,
 };
 use crate::events::{CancellationToken, EventSink, FinishStatus, PackEvent, Stage};
 use crate::naming;
 use crate::queue::GameJob;
 use crate::steam::{self, DepotEntry, StoreInfo};
 use crate::template::{self, TemplateData, TemplateDepot};
+use crate::verify::{self, Inventory, VerifyError};
 use chrono::{DateTime, Utc};
 use fs2::available_space;
 use serde::{Deserialize, Serialize};
@@ -127,6 +127,8 @@ impl PackOptions {
 enum CheckpointStage {
     Downloaded,
     Normalized,
+    /// The files did not match the Steam manifests; start over next time.
+    Rejected,
 }
 
 fn checkpoint_format_version() -> u32 {
@@ -386,7 +388,24 @@ impl Packer {
             return self.failed(job, &stem, started, &sink, message);
         }
 
-        let checkpoint = read_checkpoint(&work_dir);
+        let mut checkpoint = read_checkpoint(&work_dir);
+        if matches!(checkpoint, Some((CheckpointStage::Rejected, _))) {
+            sink.emit(PackEvent::Log(
+                "The previous download failed verification; downloading again".to_string(),
+            ));
+            if let Err(error) =
+                fs::remove_dir_all(&work_dir).and_then(|()| fs::create_dir_all(&work_dir))
+            {
+                return self.failed(
+                    job,
+                    &stem,
+                    started,
+                    &sink,
+                    format!("work directory: {error}"),
+                );
+            }
+            checkpoint = None;
+        }
         let report = if let Some((CheckpointStage::Downloaded, content_dir)) = &checkpoint {
             sink.emit(PackEvent::Log(
                 "Download already complete; skipping the download stage".to_string(),
@@ -435,14 +454,10 @@ impl Packer {
                 credentials: self.options.credentials.clone(),
                 work_dir: work_dir.clone(),
                 install_dir: Some(install_dir_name(&preflight)),
-                depots: preflight
-                    .depots
-                    .iter()
-                    .map(|depot| DepotSelector {
-                        depot_id: depot.depot_id.clone(),
-                        manifest_id: Some(depot.manifest_id.clone()),
-                    })
-                    .collect(),
+                // The engine selects the depots of the platform and language;
+                // the metadata lists those of every platform. The builds it
+                // picked are compared with the metadata afterwards.
+                depots: Vec::new(),
                 validate: true,
                 steam_guard_code: self.options.steam_guard_code.clone(),
             };
@@ -480,6 +495,35 @@ impl Packer {
 
         sink.emit(PackEvent::Stage {
             job: label.clone(),
+            stage: Stage::Verify,
+            message: "Checking every file against the Steam manifests".to_string(),
+        });
+        let inventory = match verify_download(job, &preflight, &temp, &self.cancel, &sink) {
+            Ok(inventory) => inventory,
+            Err(VerifyError::Cancelled) => {
+                return self.cancelled(job, stem, started, preflight, &sink);
+            }
+            Err(VerifyError::Failed(message)) => {
+                if let Err(error) = write_checkpoint(&work_dir, CheckpointStage::Rejected, &temp) {
+                    sink.emit(PackEvent::Log(format!("Checkpoint warning: {error}")));
+                }
+                return self.failed(
+                    job,
+                    &stem,
+                    started,
+                    &sink,
+                    format!(
+                        "verification: {message}\nNothing was archived. The files are kept in {} \
+                         until the next attempt, which downloads them again.",
+                        work_dir.display()
+                    ),
+                );
+            }
+        };
+        let depots = verified_depots(&preflight, &inventory);
+
+        sink.emit(PackEvent::Stage {
+            job: label.clone(),
             stage: Stage::Manifest,
             message: "Preparing manifests".to_string(),
         });
@@ -487,9 +531,7 @@ impl Packer {
         let steamapps = temp.join("steamapps");
         let acf_path = steamapps.join(format!("appmanifest_{}.acf", job.appid));
         let install_dir = install_dir_name(&preflight);
-        let install_path = steamapps.join("common").join(&install_dir);
-        let shared_depots: Vec<SharedDepot> = preflight
-            .depots
+        let shared_depots: Vec<SharedDepot> = depots
             .iter()
             .filter_map(|depot| {
                 depot.shared_owner.as_ref().map(|owner| SharedDepot {
@@ -505,9 +547,8 @@ impl Packer {
             name: preflight.name.clone(),
             install_dir: install_dir.clone(),
             build_id: preflight.build_id.clone(),
-            size_on_disk: directory_size(&install_path),
-            depots: preflight
-                .depots
+            size_on_disk: inventory.total_size(),
+            depots: depots
                 .iter()
                 .filter(|depot| depot.shared_owner.is_none())
                 .map(|depot| AcfDepot {
@@ -538,7 +579,9 @@ impl Packer {
             acf::read_manifest(&acf_path).ok()
         };
 
-        if !shared_depots.is_empty() {
+        // Only declare the redistributables installed when their folder exists.
+        // Otherwise they are inside the game folder, and Steam installs its own.
+        if !shared_depots.is_empty() && steamapps.join("common/Steamworks Shared").is_dir() {
             if let Err(error) = acf::write_shared_acf(&steamapps, &acf_job) {
                 return self.failed(
                     job,
@@ -691,7 +734,7 @@ impl Packer {
             info_files,
             build_id,
             build_time: preflight.build_time,
-            depots: preflight.depots,
+            depots,
             duration: started.elapsed(),
         }
     }
@@ -844,27 +887,169 @@ fn install_dir_name(preflight: &Preflight) -> String {
     preflight
         .install_dir
         .as_deref()
-        .map(naming::sanitize_install_dir)
+        .map(naming::install_dir)
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| naming::sanitize_install_dir(&preflight.name))
+        .unwrap_or_else(|| naming::install_dir(&preflight.name))
 }
 
-fn directory_size(path: &Path) -> u64 {
-    if !path.exists() {
-        return 0;
+/// Steamworks redistributables belong to app 228980, whichever game brings them.
+const REDIST_APPID: &str = "228980";
+const REDIST_DEPOTS: std::ops::RangeInclusive<u64> = 228_980..=229_099;
+
+/// Checks the prepared library: every file listed by the Steam manifests must
+/// be there and intact, and nothing else may be. Returns the game's files.
+fn verify_download(
+    job: &GameJob,
+    preflight: &Preflight,
+    temp: &Path,
+    cancel: &CancellationToken,
+    sink: &EventSink,
+) -> Result<Inventory, VerifyError> {
+    let steamapps = temp.join("steamapps");
+    let common = steamapps.join("common");
+    let depotcache = temp.join("depotcache");
+
+    // (appid, folder, depots). SteamCMD describes what it installed in app
+    // manifests. DepotDownloader only leaves the depot manifests it used.
+    let mut apps = Vec::new();
+    for entry in fs::read_dir(&steamapps).map_err(|error| error.to_string())? {
+        let path = entry.map_err(|error| error.to_string())?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if !name.starts_with("appmanifest_") || !name.ends_with(".acf") {
+            continue;
+        }
+        let manifest = acf::validate_manifest(&path)?;
+        let appid = manifest.appid.unwrap_or_default();
+        if appid == job.appid && manifest.build_id != preflight.build_id {
+            return Err(VerifyError::Failed(format!(
+                "Steam delivered build {} instead of {}; try again",
+                manifest.build_id, preflight.build_id
+            )));
+        }
+        let depots = manifest
+            .installed_depots
+            .into_iter()
+            .map(|depot| (depot.depot_id, depot.manifest))
+            .collect();
+        apps.push((appid, manifest.installdir.unwrap_or_default(), depots));
     }
-    if path.is_file() {
-        return fs::metadata(path)
-            .map(|metadata| metadata.len())
-            .unwrap_or(0);
+    if !apps.iter().any(|(appid, _, _)| *appid == job.appid) {
+        let depots = verify::manifests_in(&depotcache).map_err(|error| error.to_string())?;
+        apps.push((job.appid.clone(), install_dir_name(preflight), depots));
     }
-    let mut total = 0;
-    if let Ok(entries) = fs::read_dir(path) {
-        for entry in entries.flatten() {
-            total += directory_size(&entry.path());
+
+    let mut game = None;
+    let mut folders = Vec::new();
+    for (appid, folder, depots) in apps {
+        if naming::install_dir(&folder) != folder {
+            return Err(VerifyError::Failed(format!(
+                "unsafe install directory {folder:?}"
+            )));
+        }
+        if appid == job.appid {
+            check_builds(preflight, &depots)?;
+        }
+        let root = common.join(&folder);
+        let inventory = Inventory::load(&depots, std::slice::from_ref(&depotcache))?;
+        inventory
+            .restore_links(&root)
+            .map_err(|error| format!("symbolic links: {error}"))?;
+        inventory.verify(&root, cancel)?;
+        let unexpected = inventory
+            .unexpected_files(&root)
+            .map_err(|error| error.to_string())?;
+        if !unexpected.is_empty() {
+            return Err(VerifyError::Failed(format!(
+                "{} files are not part of the official build:\n{}",
+                unexpected.len(),
+                verify::summarize(&unexpected)
+            )));
+        }
+        sink.emit(PackEvent::Log(format!(
+            "Verified {} files from {} depots ({folder})",
+            inventory.entries.len(),
+            inventory.depots.len()
+        )));
+        folders.push(folder);
+        if appid == job.appid {
+            let platforms = inventory.platforms(&root);
+            if !platforms.is_empty()
+                && !platforms
+                    .iter()
+                    .any(|found| found.steamcmd_platform() == job.platform.steamcmd_platform())
+            {
+                return Err(VerifyError::Failed(format!(
+                    "this is not a {} build: its executables are for {}",
+                    job.platform.label(),
+                    platforms
+                        .iter()
+                        .map(|platform| platform.label())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+            game = Some(inventory);
         }
     }
-    total
+
+    for entry in fs::read_dir(&common).map_err(|error| error.to_string())? {
+        let name = entry.map_err(|error| error.to_string())?.file_name();
+        if !folders.iter().any(|folder| name == folder.as_str()) {
+            return Err(VerifyError::Failed(format!(
+                "no manifest describes {}",
+                name.to_string_lossy()
+            )));
+        }
+    }
+    game.ok_or_else(|| VerifyError::Failed("the game is missing from the download".to_string()))
+}
+
+/// The archive is named after the build found in the metadata, so the depots
+/// must be the ones of that build.
+fn check_builds(preflight: &Preflight, depots: &[(String, String)]) -> Result<(), String> {
+    for (depot_id, manifest_id) in depots {
+        let expected = preflight
+            .depots
+            .iter()
+            .find(|depot| depot.depot_id == *depot_id);
+        if let Some(expected) = expected.filter(|depot| depot.manifest_id != *manifest_id) {
+            return Err(format!(
+                "depot {depot_id} is at manifest {manifest_id}, but build {} uses {}; \
+                 the game was probably just updated, try again",
+                preflight.build_id, expected.manifest_id
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Describes the depots that were really downloaded, not every depot of the
+/// app: those of other platforms and of DLC not owned are absent.
+fn verified_depots(preflight: &Preflight, inventory: &Inventory) -> Vec<DepotEntry> {
+    inventory
+        .depots
+        .iter()
+        .map(|depot| {
+            let known = preflight
+                .depots
+                .iter()
+                .find(|known| known.depot_id == depot.depot_id);
+            let redistributable = depot
+                .depot_id
+                .parse()
+                .is_ok_and(|id: u64| REDIST_DEPOTS.contains(&id));
+            DepotEntry {
+                depot_id: depot.depot_id.clone(),
+                name: known.map(|known| known.name.clone()).unwrap_or_default(),
+                manifest_id: depot.manifest_id.clone(),
+                dlc_appid: known.and_then(|known| known.dlc_appid.clone()),
+                size_bytes: Some(depot.size),
+                shared_owner: known
+                    .and_then(|known| known.shared_owner.clone())
+                    .or_else(|| redistributable.then(|| REDIST_APPID.to_string())),
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn move_children(source: &Path, target: &Path, skip: &[&str]) -> io::Result<()> {
@@ -922,7 +1107,7 @@ fn normalize_content(content_dir: &Path, work_dir: &Path, temp: &Path) -> io::Re
 mod tests {
     use super::*;
     use crate::platform::Platform;
-    use crate::test_support::temp_dir;
+    use crate::test_support::{temp_dir, write_manifest, ManifestFile};
 
     fn fixture_preflight(_: &GameJob) -> Result<Preflight, PipelineError> {
         Ok(Preflight {
@@ -1041,6 +1226,10 @@ mod tests {
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/appmanifest_2379780.acf");
         fs::copy(fixture, steamapps.join("appmanifest_2379780.acf")).unwrap();
+        fixture_manifest(
+            &work.join("depotcache"),
+            &[ManifestFile::File("game.bin", b"game")],
+        );
         write_checkpoint(&work, CheckpointStage::Downloaded, &steamapps).unwrap();
 
         let mut options = PackOptions::for_tests(&dir);
@@ -1063,6 +1252,11 @@ mod tests {
             .is_file());
     }
 
+    /// Manifest of the only fixture depot, listing the given files.
+    fn fixture_manifest(cache: &Path, files: &[ManifestFile<'_>]) -> PathBuf {
+        write_manifest(cache, 2_379_781, 4_851_806_656_204_679_952, files)
+    }
+
     #[cfg(unix)]
     fn fake_steamcmd(dir: &Path, exit_code: i32) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -1070,8 +1264,16 @@ mod tests {
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/appmanifest_2379780.acf");
         let script = dir.join("fake-steamcmd.sh");
+        let home = dir.join("steamcmd-home");
+        fixture_manifest(
+            &home.join("depotcache"),
+            &[ManifestFile::File("game.bin", b"game")],
+        );
+        // Like the real one, writes the game at the root of the directory and
+        // keeps depot manifests next to its logs.
         let body = format!(
-            "#!/bin/sh\nset -eu\ndir=\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    +force_install_dir) dir=\"$2\"; shift 2 ;;\n    +runscript) shift 2 ;;\n    *) shift ;;\n  esac\ndone\nmkdir -p \"$dir/steamapps/common/Balatro\"\nprintf 'game' > \"$dir/steamapps/common/Balatro/game.bin\"\ncp '{}' \"$dir/steamapps/appmanifest_2379780.acf\"\necho \"Update state (0x61) downloading, progress: 50.00 (100 / 200)\"\necho \"Success! App '2379780' fully installed.\"\nexit {}\n",
+            "#!/bin/sh\nset -eu\ndir=\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    +force_install_dir) dir=\"$2\"; shift 2 ;;\n    +runscript) shift 2 ;;\n    *) shift ;;\n  esac\ndone\nmkdir -p \"$dir/steamapps\"\necho \"Logging directory: '{}/logs'\"\nprintf 'game' > \"$dir/game.bin\"\ncp '{}' \"$dir/steamapps/appmanifest_2379780.acf\"\necho \"Update state (0x61) downloading, progress: 50.00 (100 / 200)\"\necho \"Success! App '2379780' fully installed.\"\nexit {}\n",
+            home.display(),
             fixture.display(),
             exit_code
         );
@@ -1113,10 +1315,17 @@ mod tests {
     fn fake_depotdownloader(dir: &Path) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
 
+        let manifest = fixture_manifest(
+            &dir.join("fake-manifests"),
+            &[ManifestFile::File("game.bin", b"game")],
+        );
         let script = dir.join("fake-DepotDownloader.sh");
         fs::write(
             &script,
-            "#!/bin/sh\nset -eu\ndir=\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    -dir) dir=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nmkdir -p \"$dir/.DepotDownloader\"\nprintf 'game' > \"$dir/game.bin\"\nprintf 'metadata' > \"$dir/.DepotDownloader/state\"\n",
+            format!(
+                "#!/bin/sh\nset -eu\ndir=\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    -dir) dir=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nmkdir -p \"$dir/.DepotDownloader\"\nprintf 'game' > \"$dir/game.bin\"\ncp '{}' \"$dir/.DepotDownloader/\"\n",
+                manifest.display()
+            ),
         )
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1148,6 +1357,70 @@ mod tests {
         assert!(!output.join("steamapps/.DepotDownloader").exists());
         let acf = fs::read_to_string(output.join("steamapps/appmanifest_2379780.acf")).unwrap();
         assert!(acf.contains("\"SizeOnDisk\"\t\t\"4\""), "{acf}");
+        assert!(output
+            .join("depotcache/2379781_4851806656204679952.manifest")
+            .is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_files_that_differ_from_the_manifest_then_starts_over() {
+        let dir = temp_dir("pack-verify");
+        let mut options = PackOptions::for_tests(&dir);
+        options.downloader_kind = DownloaderKind::DepotDownloader;
+        options.settings.depotdownloader_path = Some(fake_depotdownloader(&dir));
+        options.settings.skip_compression = true;
+        let manifests = dir.join("fake-manifests");
+        let packer = Packer::with_preflight(options, Arc::new(fixture_preflight));
+        let run = || {
+            packer.run(
+                &GameJob::new(Platform::Linux64, "2379780"),
+                EventSink::noop(),
+            )
+        };
+
+        for (files, expected) in [
+            (
+                vec![ManifestFile::File("game.bin", b"GAME")],
+                "content differs",
+            ),
+            (
+                vec![
+                    ManifestFile::File("game.bin", b"game"),
+                    ManifestFile::File("data.bin", b"data"),
+                ],
+                "data.bin: missing",
+            ),
+            (
+                vec![ManifestFile::Link("current", "game.bin")],
+                "not part of the official build",
+            ),
+        ] {
+            fixture_manifest(&manifests, &files);
+            let outcome = run();
+            let PackStatus::Failed(message) = &outcome.status else {
+                panic!("expected a failure, got {:?}", outcome.status);
+            };
+            assert!(message.contains(expected), "{message}");
+            assert!(!dir.join(&outcome.stem).exists() && outcome.output.is_none());
+        }
+
+        fixture_manifest(&manifests, &[ManifestFile::File("game.bin", b"game")]);
+        let outcome = run();
+        assert!(
+            matches!(outcome.status, PackStatus::Completed),
+            "{:?}",
+            outcome.status
+        );
+    }
+
+    #[test]
+    fn refuses_depots_of_another_build() {
+        let preflight = fixture_preflight(&GameJob::new(Platform::Linux64, "2379780")).unwrap();
+        let depot = |manifest: &str| [("2379781".to_string(), manifest.to_string())];
+        check_builds(&preflight, &depot("4851806656204679952")).unwrap();
+        let error = check_builds(&preflight, &depot("1")).unwrap_err();
+        assert!(error.contains("just updated"), "{error}");
     }
 
     #[cfg(unix)]

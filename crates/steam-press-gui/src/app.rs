@@ -2910,6 +2910,7 @@ fn progress_for(stage: Stage) -> f32 {
         Stage::Preflight => 0.05,
         Stage::Download => 0.2,
         Stage::Normalize => 0.45,
+        Stage::Verify => 0.5,
         Stage::Manifest => 0.55,
         Stage::Archive => 0.7,
         Stage::Template => 0.9,

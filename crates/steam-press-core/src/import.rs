@@ -10,6 +10,8 @@ use crate::pack::{compress_directory, CompressOutcome, PackStatus, PipelineError
 use crate::platform::Platform;
 use crate::steam::{AppInfo, StoreInfo};
 use crate::template::{self, TemplateData, TemplateDepot};
+use crate::vdf;
+use crate::verify::{self, Inventory, VerifyError};
 use chrono::Utc;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,13 +21,16 @@ use std::time::{Duration, Instant};
 pub struct ImportOptions {
     pub settings: Settings,
     pub paths: Paths,
+    /// Game folder inside a Steam library: `steamapps/common/<game>`.
     pub source: PathBuf,
     pub appid: String,
     pub branch: String,
-    pub platform: Platform,
+    /// Detected from the official executables when absent.
+    pub platform: Option<Platform>,
     pub name: Option<String>,
-    pub install_dir: Option<String>,
     pub fresh: bool,
+    /// Directories searched for depot manifests before Steam's own.
+    pub depotcaches: Vec<PathBuf>,
     pub depot_names: DepotNames,
 }
 
@@ -36,6 +41,9 @@ pub struct ImportOutcome {
     pub output: Option<PathBuf>,
     pub manifest: Option<PathBuf>,
     pub copied_bytes: u64,
+    pub verified_files: usize,
+    /// Files left out because no official manifest lists them.
+    pub skipped_files: usize,
     pub duration: Duration,
 }
 
@@ -47,18 +55,140 @@ impl ImportOutcome {
             output: Some(output),
             manifest: None,
             copied_bytes: 0,
+            verified_files: 0,
+            skipped_files: 0,
             duration,
         }
     }
 }
 
-/// Imports a local game directory, generating clean manifests and an archive.
+/// What Steam recorded about an installed game.
+struct Installation {
+    name: String,
+    install_dir: String,
+    build_id: String,
+    branch: Option<String>,
+    /// Depot, manifest and optional DLC app.
+    depots: Vec<(String, String, Option<String>)>,
+    shared_depots: Vec<SharedDepot>,
+    steamapps: PathBuf,
+}
+
+impl Installation {
+    fn read(source: &Path, appid: &str) -> Result<Self, String> {
+        let source =
+            fs::canonicalize(source).map_err(|error| format!("{}: {error}", source.display()))?;
+        let common = source.parent().filter(|parent| parent.ends_with("common"));
+        let steamapps = common.and_then(Path::parent).ok_or_else(|| {
+            format!(
+                "{} is not a game folder of a Steam library (steamapps/common/<game>)",
+                source.display()
+            )
+        })?;
+        let path = steamapps.join(format!("appmanifest_{appid}.acf"));
+        let manifest = acf::validate_manifest(&path)
+            .map_err(|error| format!("app manifest {}: {error}", path.display()))?;
+        let install_dir = manifest.installdir.unwrap_or_default();
+        let folder = source.file_name().unwrap_or_default().to_string_lossy();
+        if install_dir != folder {
+            return Err(format!(
+                "app {appid} is installed in {install_dir:?}, not in {folder:?}"
+            ));
+        }
+
+        let text = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+        let root = vdf::parse(&text)?;
+        let state = root
+            .get("AppState")
+            .ok_or("app manifest without an AppState section")?;
+        if state.get_str("StateFlags") != Some("4") {
+            return Err(
+                "Steam has not finished installing or updating this game; let it finish first"
+                    .to_string(),
+            );
+        }
+        let recorded = state.get("InstalledDepots");
+        let shared_depots = state
+            .get("SharedDepots")
+            .and_then(vdf::Value::as_object)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|(depot_id, owner)| {
+                Some(SharedDepot {
+                    depot_id: depot_id.clone(),
+                    owner_appid: owner.as_str()?.to_string(),
+                    manifest_id: String::new(),
+                    size: 0,
+                })
+            })
+            .collect();
+        Ok(Self {
+            name: manifest.name,
+            install_dir,
+            build_id: manifest.build_id,
+            branch: ["UserConfig", "MountedConfig"]
+                .iter()
+                .filter_map(|section| state.get(section)?.get_str("BetaKey"))
+                .find(|branch| !branch.is_empty())
+                .map(str::to_string),
+            depots: manifest
+                .installed_depots
+                .into_iter()
+                .map(|depot| {
+                    let dlc = recorded
+                        .and_then(|depots| depots.get(&depot.depot_id)?.get_str("dlcappid"))
+                        .map(str::to_string);
+                    (depot.depot_id, depot.manifest, dlc)
+                })
+                .collect(),
+            shared_depots,
+            steamapps: steamapps.to_path_buf(),
+        })
+    }
+}
+
+fn verification_error(error: VerifyError) -> PipelineError {
+    match error {
+        VerifyError::Cancelled => PipelineError::Invalid("import cancelled".to_string()),
+        VerifyError::Failed(message) => PipelineError::Invalid(format!(
+            "verification: {message}\nNothing was archived. If files are missing or modified, use \
+             \"Verify integrity of game files\" in Steam, then try again."
+        )),
+    }
+}
+
+/// Picks the platform when the user did not: 64-bit wins when both exist.
+fn detect_platform(found: &[Platform]) -> Result<Platform, String> {
+    let undecided =
+        || "the platform of this build cannot be determined; choose it with --os".to_string();
+    let best = found
+        .iter()
+        .copied()
+        .max_by_key(|platform| platform.bitness())
+        .ok_or_else(undecided)?;
+    if found
+        .iter()
+        .any(|platform| platform.steamcmd_platform() != best.steamcmd_platform())
+    {
+        return Err(undecided());
+    }
+    Ok(best)
+}
+
+/// Imports an installed game: only official files, each proven intact, with the
+/// build and depots that Steam really installed.
 pub fn import_local(
     options: &ImportOptions,
     sink: EventSink,
 ) -> Result<ImportOutcome, PipelineError> {
-    let info = crate::steam::fetch_app_info(&options.appid, &options.branch)
-        .map_err(PipelineError::Steam)?;
+    // Online metadata is only used for descriptions; the import works without.
+    let info = match crate::steam::fetch_app_info(&options.appid, &options.branch) {
+        Ok(info) => Some(info),
+        Err(error) => {
+            sink.emit(PackEvent::Log(format!("Steam metadata warning: {error}")));
+            None
+        }
+    };
     let store = crate::steam::fetch_store_info(&options.appid).ok();
     import_local_with_info(options, info, store, sink)
 }
@@ -66,32 +196,61 @@ pub fn import_local(
 /// Testable import path with pre-fetched Steam metadata.
 pub fn import_local_with_info(
     options: &ImportOptions,
-    info: AppInfo,
+    info: Option<AppInfo>,
     store: Option<StoreInfo>,
     sink: EventSink,
 ) -> Result<ImportOutcome, PipelineError> {
     let started = Instant::now();
-    if !options.source.is_dir() {
+    let installation =
+        Installation::read(&options.source, &options.appid).map_err(PipelineError::Invalid)?;
+    let branch = installation.branch.as_deref().unwrap_or("public");
+    if !branch.eq_ignore_ascii_case(options.branch.trim()) {
         return Err(PipelineError::Invalid(format!(
-            "{} is not a directory",
-            options.source.display()
+            "the installed branch is {branch:?}, not {:?}; choose it with --branch",
+            options.branch
         )));
     }
+
+    let mut caches = options.depotcaches.clone();
+    caches.push(installation.steamapps.join("depotcache"));
+    if let Some(library) = installation.steamapps.parent() {
+        caches.push(library.join("depotcache"));
+    }
+    caches.extend(verify::steam_depotcaches());
+    let pairs: Vec<(String, String)> = installation
+        .depots
+        .iter()
+        .map(|(depot, manifest, _)| (depot.clone(), manifest.clone()))
+        .collect();
+    let inventory = Inventory::load(&pairs, &caches).map_err(PipelineError::Invalid)?;
+
+    let found = inventory.platforms(&options.source);
+    let platform = match options.platform {
+        Some(platform) => {
+            if !found.is_empty()
+                && !found
+                    .iter()
+                    .any(|found| found.steamcmd_platform() == platform.steamcmd_platform())
+            {
+                sink.emit(PackEvent::Log(format!(
+                    "Warning: labelled {}, but the executables are for {}",
+                    platform.label(),
+                    found[0].label()
+                )));
+            }
+            platform
+        }
+        None => detect_platform(&found).map_err(PipelineError::Invalid)?,
+    };
 
     let name = options
         .name
         .clone()
         .filter(|name| !name.trim().is_empty())
-        .unwrap_or(info.name.clone());
-    let install_dir = options
-        .install_dir
-        .clone()
-        .filter(|dir| !dir.trim().is_empty())
-        .or(info.install_dir.clone())
-        .map(|dir| naming::sanitize_install_dir(&dir))
-        .filter(|dir| !dir.is_empty())
-        .unwrap_or_else(|| naming::sanitize_install_dir(&name));
-    let stem = naming::output_stem(&name, &info.build_id, options.platform, &options.branch);
+        .unwrap_or_else(|| installation.name.clone());
+    let install_dir = installation.install_dir.clone();
+    let build_id = installation.build_id.clone();
+    let stem = naming::output_stem(&name, &build_id, platform, &options.branch);
     let output_dir = options.settings.output_dir(&options.paths);
     fs::create_dir_all(&output_dir).map_err(|error| PipelineError::Io(error.to_string()))?;
 
@@ -124,11 +283,37 @@ pub fn import_local_with_info(
 
     sink.emit(PackEvent::Stage {
         job: stem.clone(),
-        stage: Stage::Normalize,
-        message: "Copying the local installation".to_string(),
+        stage: Stage::Verify,
+        message: "Copying the official files and checking them against the Steam manifests"
+            .to_string(),
     });
-    let copied_bytes = copy_tree(&options.source, &install_path)
+    if let Err(error) = inventory.copy_verified(
+        &options.source,
+        &install_path,
+        &crate::events::CancellationToken::new(),
+    ) {
+        let _ = fs::remove_dir_all(&work_dir);
+        return Err(verification_error(error));
+    }
+    inventory
+        .save_manifests(&temp.join("depotcache"))
         .map_err(|error| PipelineError::Io(error.to_string()))?;
+    let unexpected = inventory
+        .unexpected_files(&options.source)
+        .map_err(|error| PipelineError::Io(error.to_string()))?;
+    let copied_bytes = inventory.total_size();
+    sink.emit(PackEvent::Log(format!(
+        "Verified {} files from {} depots",
+        inventory.entries.len(),
+        inventory.depots.len()
+    )));
+    if !unexpected.is_empty() {
+        sink.emit(PackEvent::Log(format!(
+            "Left out {} files that are not part of the official build:\n{}",
+            unexpected.len(),
+            verify::summarize(&unexpected)
+        )));
+    }
 
     sink.emit(PackEvent::Stage {
         job: stem.clone(),
@@ -136,45 +321,30 @@ pub fn import_local_with_info(
         message: "Generating clean manifests".to_string(),
     });
 
-    let shared_depots: Vec<SharedDepot> = info
-        .depots
-        .iter()
-        .filter_map(|depot| {
-            depot.shared_owner.as_ref().map(|owner| SharedDepot {
-                depot_id: depot.depot_id.clone(),
-                owner_appid: owner.clone(),
-                manifest_id: depot.manifest_id.clone(),
-                size: depot.size_bytes.unwrap_or(0),
-            })
-        })
-        .collect();
+    // The redistributables are not in the game folder, so they are referenced
+    // but not declared installed: Steam provides them.
     let acf_job = AcfJob {
         appid: options.appid.clone(),
         name: name.clone(),
-        install_dir: install_dir.clone(),
-        build_id: info.build_id.clone(),
+        install_dir,
+        build_id: build_id.clone(),
         size_on_disk: copied_bytes,
-        depots: info
+        depots: installation
             .depots
             .iter()
-            .filter(|depot| depot.shared_owner.is_none())
-            .map(|depot| AcfDepot {
-                depot_id: depot.depot_id.clone(),
-                manifest_id: depot.manifest_id.clone(),
-                size: depot.size_bytes.unwrap_or(0),
-                dlc_appid: depot.dlc_appid.clone(),
+            .zip(&inventory.depots)
+            .map(|((depot_id, manifest_id, dlc_appid), verified)| AcfDepot {
+                depot_id: depot_id.clone(),
+                manifest_id: manifest_id.clone(),
+                size: verified.size,
+                dlc_appid: dlc_appid.clone(),
             })
             .collect(),
-        shared_depots: shared_depots.clone(),
+        shared_depots: installation.shared_depots.clone(),
         install_scripts: Vec::new(),
     };
-    let steamapps = temp.join("steamapps");
-    acf::write_acf(&steamapps, &acf_job)
+    acf::write_acf(&temp.join("steamapps"), &acf_job)
         .map_err(|error| PipelineError::Archive(format!("manifest: {error}")))?;
-    if !shared_depots.is_empty() {
-        acf::write_shared_acf(&steamapps, &acf_job)
-            .map_err(|error| PipelineError::Archive(format!("shared manifest: {error}")))?;
-    }
 
     sink.emit(PackEvent::Stage {
         job: stem.clone(),
@@ -204,11 +374,14 @@ pub fn import_local_with_info(
     });
     let data = TemplateData {
         game_name: name.clone(),
-        os: options.platform.os_tag().to_string(),
+        os: platform.os_tag().to_string(),
         branch: options.branch.clone(),
-        build_id: info.build_id.clone(),
+        build_id: build_id.clone(),
+        // Steam only dates the current build.
         build_datetime: info
-            .build_time
+            .as_ref()
+            .filter(|info| info.build_id == build_id)
+            .and_then(|info| info.build_time)
             .map(template::format_utc_datetime)
             .unwrap_or_default(),
         upload_datetime: template::format_utc_datetime(Utc::now()),
@@ -221,7 +394,7 @@ pub fn import_local_with_info(
         username: options.settings.uploader.clone(),
         filehost: options.settings.filehost.clone(),
         upload_date: Utc::now().format("%Y-%m-%d").to_string(),
-        depots: info
+        depots: inventory
             .depots
             .iter()
             .map(|depot| TemplateDepot {
@@ -230,7 +403,13 @@ pub fn import_local_with_info(
                     .depot_names
                     .get(&depot.depot_id)
                     .map(str::to_string)
-                    .or_else(|| Some(depot.name.clone()))
+                    .or_else(|| {
+                        let known = info.as_ref()?.depots.iter();
+                        known
+                            .clone()
+                            .find(|known| known.depot_id == depot.depot_id)
+                            .map(|known| known.name.clone())
+                    })
                     .unwrap_or_default(),
                 manifest_id: depot.manifest_id.clone(),
             })
@@ -269,44 +448,30 @@ pub fn import_local_with_info(
         output: Some(output),
         manifest,
         copied_bytes,
+        verified_files: inventory.entries.len(),
+        skipped_files: unexpected.len(),
         duration: started.elapsed(),
     })
-}
-
-fn copy_tree(source: &Path, destination: &Path) -> std::io::Result<u64> {
-    let mut copied = 0;
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let metadata = fs::metadata(entry.path())?;
-        let target = destination.join(entry.file_name());
-        if metadata.is_dir() {
-            fs::create_dir_all(&target)?;
-            copied += copy_tree(&entry.path(), &target)?;
-        } else if metadata.is_file() {
-            fs::copy(entry.path(), &target)?;
-            copied += metadata.len();
-        }
-    }
-    Ok(copied)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::steam::DepotEntry;
-    use crate::test_support::temp_dir;
+    use crate::test_support::{temp_dir, write_manifest, ManifestFile};
 
-    fn app_info() -> AppInfo {
+    /// Metadata of a newer build than the installed one.
+    fn newer_info() -> AppInfo {
         AppInfo {
             appid: "2379780".into(),
             name: "Balatro".into(),
             install_dir: Some("Balatro".into()),
-            build_id: "18674832".into(),
+            build_id: "99999999".into(),
             build_time: None,
             depots: vec![DepotEntry {
                 depot_id: "2379781".into(),
                 name: "Balatro".into(),
-                manifest_id: "4851806656204679952".into(),
+                manifest_id: "777".into(),
                 dlc_appid: None,
                 size_bytes: Some(4),
                 shared_owner: None,
@@ -314,39 +479,131 @@ mod tests {
         }
     }
 
-    #[test]
-    fn imports_a_local_directory_without_downloading() {
-        let root = temp_dir("import-local");
-        let source = root.join("installed");
-        fs::create_dir_all(&source).unwrap();
-        fs::write(source.join("Balatro.exe"), b"game").unwrap();
-        let options = ImportOptions {
+    /// Steam library with one game and a mod.
+    fn library(root: &Path) -> ImportOptions {
+        let steamapps = root.join("library/steamapps");
+        let source = steamapps.join("common/Balatro");
+        fs::create_dir_all(source.join("mods")).unwrap();
+        fs::write(source.join("Balatro.love"), b"game").unwrap();
+        fs::write(source.join("mods/cheat.lua"), b"mod").unwrap();
+        write_manifest(
+            &root.join("library/depotcache"),
+            2_379_781,
+            4_851_806_656_204_679_952,
+            &[ManifestFile::File("Balatro.love", b"game")],
+        );
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/appmanifest_2379780.acf");
+        fs::copy(fixture, steamapps.join("appmanifest_2379780.acf")).unwrap();
+        ImportOptions {
             settings: Settings {
                 output_dir: Some(root.join("outputs")),
                 skip_compression: true,
                 ..Default::default()
             },
-            paths: Paths::under(&root),
+            paths: Paths::under(root),
             source,
             appid: "2379780".into(),
             branch: "public".into(),
-            platform: Platform::Linux64,
+            platform: Some(Platform::Linux64),
             name: None,
-            install_dir: None,
             fresh: true,
+            depotcaches: Vec::new(),
             depot_names: DepotNames::default(),
-        };
-        let outcome =
-            import_local_with_info(&options, app_info(), None, EventSink::noop()).unwrap();
+        }
+    }
+
+    fn import(options: &ImportOptions) -> Result<ImportOutcome, PipelineError> {
+        import_local_with_info(options, Some(newer_info()), None, EventSink::noop())
+    }
+
+    fn edit_app_manifest(options: &ImportOptions, from: &str, to: &str) {
+        let path = options
+            .source
+            .join("../../appmanifest_2379780.acf")
+            .canonicalize()
+            .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(from));
+        fs::write(path, text.replace(from, to)).unwrap();
+    }
+
+    #[test]
+    fn imports_only_official_files_with_the_installed_build() {
+        let root = temp_dir("import-local");
+        let outcome = import(&library(&root)).unwrap();
         assert!(matches!(outcome.status, PackStatus::Completed));
-        assert_eq!(outcome.copied_bytes, 4);
+        assert_eq!(outcome.stem, "Balatro.Build.18674832.Linux64.public");
+        assert_eq!(
+            (
+                outcome.copied_bytes,
+                outcome.verified_files,
+                outcome.skipped_files
+            ),
+            (4, 1, 1)
+        );
         let output = outcome.output.unwrap();
-        assert!(output.is_dir());
         assert!(output
-            .join("steamapps/common/Balatro/Balatro.exe")
+            .join("steamapps/common/Balatro/Balatro.love")
             .is_file());
-        let manifest = output.join("steamapps/appmanifest_2379780.acf");
-        assert!(manifest.is_file());
-        acf::validate_manifest(&manifest).unwrap();
+        assert!(!output.join("steamapps/common/Balatro/mods").exists());
+        assert!(output
+            .join("depotcache/2379781_4851806656204679952.manifest")
+            .is_file());
+        let manifest =
+            acf::validate_manifest(&output.join("steamapps/appmanifest_2379780.acf")).unwrap();
+        assert_eq!(manifest.build_id, "18674832");
+        assert_eq!(manifest.installed_depots[0].manifest, "4851806656204679952");
+        assert!(!output.join("steamapps/appmanifest_228980.acf").exists());
+    }
+
+    #[test]
+    fn refuses_a_modified_installation() {
+        let root = temp_dir("import-modified");
+        let options = library(&root);
+        fs::write(options.source.join("Balatro.love"), b"hack").unwrap();
+        let error = import(&options).unwrap_err().to_string();
+        assert!(error.contains("Balatro.love: content differs"), "{error}");
+        assert_eq!(fs::read_dir(root.join("outputs")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn refuses_a_folder_outside_a_library_or_an_unfinished_update() {
+        let root = temp_dir("import-refused");
+        let mut options = library(&root);
+        edit_app_manifest(
+            &options,
+            "\"StateFlags\"\t\t\"4\"",
+            "\"StateFlags\"\t\t\"1030\"",
+        );
+        let error = import(&options).unwrap_err().to_string();
+        assert!(error.contains("not finished"), "{error}");
+        options.source = root.join("library");
+        let error = import(&options).unwrap_err().to_string();
+        assert!(error.contains("Steam library"), "{error}");
+    }
+
+    #[test]
+    fn requires_the_installed_branch() {
+        let root = temp_dir("import-branch");
+        let mut options = library(&root);
+        edit_app_manifest(
+            &options,
+            "\"UserConfig\"\n\t{",
+            "\"UserConfig\"\n\t{\n\t\t\"BetaKey\"\t\t\"beta\"",
+        );
+        let error = import(&options).unwrap_err().to_string();
+        assert!(error.contains("--branch"), "{error}");
+        options.branch = "beta".into();
+        assert!(import(&options).unwrap().stem.ends_with(".beta"));
+    }
+
+    #[test]
+    fn detects_the_platform_only_when_it_is_certain() {
+        use Platform::{Linux64, Win32, Win64};
+        assert_eq!(detect_platform(&[Win32, Win64]), Ok(Win64));
+        assert_eq!(detect_platform(&[Win32]), Ok(Win32));
+        assert!(detect_platform(&[Win64, Linux64]).is_err());
+        assert!(detect_platform(&[]).is_err());
     }
 }

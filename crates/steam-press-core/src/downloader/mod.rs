@@ -6,11 +6,13 @@ pub mod steamcmd;
 
 use crate::config::Settings;
 use crate::events::EventSink;
+use crate::naming;
 use crate::platform::Platform;
 use crate::queue::{GameJob, WorkshopJob};
 use crate::steam::DepotEntry;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::fs;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,6 +224,47 @@ pub fn create(kind: DownloaderKind, settings: &Settings) -> Box<dyn Downloader> 
             Box::new(depotdownloader::DepotDownloader::from_settings(settings))
         }
     }
+}
+
+/// SteamCMD and DepotDownloader both write the game at the root of the work
+/// directory. Moves it to `steamapps/common/<install_dir>`, like in a Steam
+/// library, and returns the `steamapps` directory.
+fn stage_into_library(request: &DownloadRequest) -> Result<PathBuf, DownloadError> {
+    let error = |error: std::io::Error| {
+        DownloadError::Failed(format!("staging downloaded content: {error}"))
+    };
+    let install_dir = request
+        .install_dir
+        .as_deref()
+        .map(naming::install_dir)
+        .unwrap_or_default();
+    if install_dir.is_empty() {
+        return Err(DownloadError::Failed(
+            "Steam does not give an install directory for this app".to_string(),
+        ));
+    }
+
+    let steamapps = request.work_dir.join("steamapps");
+    let game = steamapps.join("common").join(&install_dir);
+    fs::create_dir_all(&game).map_err(error)?;
+    for entry in fs::read_dir(&request.work_dir).map_err(error)? {
+        let entry = entry.map_err(error)?;
+        let name = entry.file_name();
+        if name == "steamapps"
+            || name == ".DepotDownloader"
+            || name.to_string_lossy().starts_with(".steam-press-")
+        {
+            continue;
+        }
+        let destination = game.join(&name);
+        if destination.is_dir() && !destination.is_symlink() {
+            fs::remove_dir_all(&destination).map_err(error)?;
+        } else if fs::symlink_metadata(&destination).is_ok() {
+            fs::remove_file(&destination).map_err(error)?;
+        }
+        fs::rename(entry.path(), &destination).map_err(error)?;
+    }
+    Ok(steamapps)
 }
 
 #[cfg(test)]

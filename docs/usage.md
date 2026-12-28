@@ -141,7 +141,7 @@ un code frais ou relancer après approbation mobile.
 
 ```bash
 # Importer une installation existante sans télécharger.
-steam-press import /games/MyGame --appid 2379780 --os lin64 --compressor 7z
+steam-press import ~/.local/share/Steam/steamapps/common/MyGame --appid 2379780 --compressor 7z
 
 # Comparer deux dossiers de build.
 steam-press diff ./build-a ./build-b
@@ -153,7 +153,11 @@ steam-press diff ./build-a ./build-b --archive --stem MyGame.patch
 steam-press diff ./build-a ./build-b --json
 ```
 
-`import` lit les métadonnées Steam, prépare les manifestes et compresse le dossier fourni.
+`import` attend un dossier de jeu d'une bibliothèque Steam. Il reprend la build, la branche et
+les dépôts réellement installés, vérifie la taille et le SHA-1 de chaque fichier avec les
+manifestes de `depotcache`, puis ne copie que les fichiers officiels : mods et sauvegardes sont
+ignorés, un fichier modifié ou manquant arrête l'import. La plateforme est détectée si `--os`
+est absent ; `--depotcache` ajoute un dossier de manifestes.
 `diff` compare les tailles et les empreintes SHA-256, affiche les fichiers ajoutés, modifiés et
 supprimés, puis peut copier les ajouts/modifications dans une archive. Quand des fichiers ont
 été supprimés, l'archive contient aussi `deleted_files.txt` ; il faut appliquer cette liste
@@ -180,8 +184,12 @@ Après téléchargement, Steam Press :
    temporaires ;
 3. remet `LastOwner` et `LauncherPath` à `"0"` dans l'`.acf` existant ;
 4. génère un `.acf` complet si le moteur n'en a pas fourni ;
-5. génère un `appmanifest_228980.acf` pour les dépôts partagés ;
+5. génère un `appmanifest_228980.acf` si les dépôts partagés ont été téléchargés ;
 6. calcule les lignes `depot - nom [Manifest id]`.
+
+Avant l'archivage, chaque fichier est comparé aux manifestes de dépôt (taille et SHA-1). Un
+fichier manquant, modifié ou inattendu arrête le job ; la tentative suivante télécharge à
+nouveau.
 
 Un `.acf` généré contient `StateFlags 4`, `LastUpdated "0"`, `LastPlayed "0"`,
 `LastOwner "0"`, `InstalledDepots`, `UserConfig` et `MountedConfig`.
