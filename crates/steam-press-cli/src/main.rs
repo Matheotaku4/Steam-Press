@@ -116,6 +116,10 @@ pub struct LoginArgs {
     /// Read the password from standard input instead of prompting.
     #[arg(long)]
     pub password_stdin: bool,
+    /// Sign in by scanning a QR code with the Steam mobile app. No password is
+    /// stored; downloads then use DepotDownloader.
+    #[arg(long, conflicts_with_all = ["username", "password_stdin"])]
+    pub qr: bool,
 }
 
 #[derive(Debug, clap::Args)]

@@ -12,6 +12,9 @@ All notable changes are documented here. The format follows
   before it is archived. Missing, modified or unexpected files, depots of
   another build and executables of another platform stop the job. The manifests
   used are stored in the archive under `depotcache/`.
+- Sign-in with a QR code: `steam-press login --qr`, or Settings > Steam account.
+  No password is stored; DepotDownloader keeps the token and is selected
+  automatically.
 - `import` detects the platform when `--os` is omitted, accepts `--depotcache`,
   and reports `verifiedFiles` and `skippedFiles` in its JSON output.
 

@@ -43,6 +43,7 @@ updater installs automatically on Linux and macOS and points Windows users at th
 - GUI queues and the finished-job history are saved automatically and restored at the next
   launch.
 - Automatic GUI updates from the main `v*` releases, with SHA-256 verification and restart.
+- Sign-in with a QR code from the Steam mobile app, without storing a password.
 
 ## Architecture
 
@@ -98,6 +99,9 @@ the test suite on Linux, and workspace checks on macOS and Windows.
 ```bash
 # Save Steam credentials (encrypted locally), or use --anonymous later.
 steam-press login
+
+# Or scan a QR code with the Steam mobile app; downloads then use DepotDownloader.
+steam-press login --qr
 
 # Find a game by name (add --json for scripts).
 steam-press search "half-life"

@@ -16,8 +16,9 @@ use steam_press_core::compressor::Compressor;
 use steam_press_core::config::{Paths, Settings};
 use steam_press_core::credentials::{CredentialStore, SavedCredentials};
 use steam_press_core::depots::DepotNames;
+use steam_press_core::downloader::qr_login::{self, QrCode};
 use steam_press_core::downloader::{normalize_steam_guard_code, Credentials, DownloaderKind};
-use steam_press_core::events::{EventSink, FinishStatus, PackEvent, Stage};
+use steam_press_core::events::{CancellationToken, EventSink, FinishStatus, PackEvent, Stage};
 use steam_press_core::pack::{PackOptions, Packer};
 use steam_press_core::platform::Platform;
 use steam_press_core::queue::{GameJob, WorkshopJob};
@@ -97,6 +98,38 @@ struct LoginForm {
     username: String,
     password: String,
     steam_guard_code: String,
+    /// Account signed in with a QR code, used unless a password is typed.
+    qr_account: Option<String>,
+}
+
+impl LoginForm {
+    fn uses_qr(&self) -> bool {
+        self.password.is_empty()
+            && self
+                .qr_account
+                .as_ref()
+                .is_some_and(|account| account.eq_ignore_ascii_case(self.username.trim()))
+    }
+}
+
+enum QrMessage {
+    Code(QrCode),
+    Finished(Result<String, String>),
+}
+
+/// QR sign-in in progress. Dropping it stops DepotDownloader.
+struct QrLogin {
+    receiver: Receiver<QrMessage>,
+    cancel: CancellationToken,
+    code: Option<QrCode>,
+}
+
+impl Drop for QrLogin {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        // The channel closes once the child process is gone.
+        while self.receiver.recv_timeout(Duration::from_secs(1)).is_ok() {}
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +152,8 @@ enum UiAction {
     SaveSettings,
     SaveLogin,
     DeleteLogin,
+    StartQrLogin,
+    CancelQrLogin,
     SyncDepots,
     OpenOutput,
     ImportGames,
@@ -237,6 +272,7 @@ pub struct SteamPressApp {
     game_form: GameForm,
     workshop_form: WorkshopForm,
     login: LoginForm,
+    qr_login: Option<QrLogin>,
     guard_retry: Option<GuardRetry>,
     game_search: String,
     game_search_results: Vec<StoreSearchItem>,
@@ -298,6 +334,9 @@ impl SteamPressApp {
                 .and_then(|saved| saved.password.clone())
                 .unwrap_or_default(),
             steam_guard_code: String::new(),
+            qr_account: saved
+                .filter(|saved| saved.qr_session)
+                .map(|saved| saved.username),
         };
         Self::assemble(paths, settings, depot_names, login)
     }
@@ -341,7 +380,11 @@ impl SteamPressApp {
             workshop_io_path: workshop_file.to_string_lossy().into_owned(),
             paths,
             settings,
-            downloader_kind: DownloaderKind::SteamCmd,
+            downloader_kind: if login.uses_qr() {
+                DownloaderKind::DepotDownloader
+            } else {
+                DownloaderKind::SteamCmd
+            },
             tab: Tab::Library,
             game_queue,
             workshop_queue,
@@ -350,6 +393,7 @@ impl SteamPressApp {
             game_form: GameForm::default(),
             workshop_form: WorkshopForm::default(),
             login,
+            qr_login: None,
             guard_retry: None,
             game_search: String::new(),
             game_search_results: Vec::new(),
@@ -443,7 +487,7 @@ impl SteamPressApp {
     }
 
     fn start_update_check(&mut self, context: &egui::Context) {
-        if self.update.checking || self.update.installing {
+        if !updater::ENABLED || self.update.checking || self.update.installing {
             return;
         }
         let (sender, receiver) = mpsc::channel();
@@ -460,7 +504,7 @@ impl SteamPressApp {
     }
 
     fn start_update_install(&mut self, context: &egui::Context) {
-        if self.update.installing || self.update.checking {
+        if !updater::ENABLED || self.update.installing || self.update.checking {
             return;
         }
         if self.running {
@@ -547,25 +591,28 @@ impl SteamPressApp {
                 } else {
                     Some(self.login.password.clone())
                 },
+                qr_session: self.login.uses_qr(),
             });
         }
         match CredentialStore::new(&self.paths).load(&self.settings.key)? {
             Some(saved) => Ok(Credentials {
                 username: saved.username,
                 password: saved.password,
+                qr_session: saved.qr_session,
             }),
             None => Err("No account configured. Enter one below or use \"anonymous\".".to_string()),
         }
     }
 
     fn pack_options(&self) -> Result<PackOptions, String> {
+        let credentials = self.current_credentials()?;
         Ok(PackOptions {
             settings: self.settings.clone(),
             paths: self.paths.clone(),
-            downloader_kind: self.downloader_kind,
+            downloader_kind: credentials.engine(Some(self.downloader_kind))?,
             dry_run: false,
             fresh: false,
-            credentials: self.current_credentials()?,
+            credentials,
             steam_guard_code: normalize_steam_guard_code(Some(&self.login.steam_guard_code)),
             depot_names: self.depot_names.clone(),
         })
@@ -948,10 +995,67 @@ impl SteamPressApp {
             } else {
                 Some(self.login.password.clone())
             },
+            qr_session: self.login.uses_qr(),
         };
         match CredentialStore::new(&self.paths).save(&credentials, &self.settings.key) {
             Ok(()) => self.status_message = Some("Credentials saved.".to_string()),
             Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn start_qr_login(&mut self) {
+        let (sender, receiver) = mpsc::channel();
+        let cancel = CancellationToken::new();
+        let (settings, paths, token) = (self.settings.clone(), self.paths.clone(), cancel.clone());
+        std::thread::spawn(move || {
+            let codes = sender.clone();
+            let result = qr_login::sign_in(&settings, &paths, &token, move |code| {
+                let _ = codes.send(QrMessage::Code(code));
+            });
+            let _ = sender.send(QrMessage::Finished(
+                result.map_err(|error| error.to_string()),
+            ));
+        });
+        self.error = None;
+        self.status_message = None;
+        self.qr_login = Some(QrLogin {
+            receiver,
+            cancel,
+            code: None,
+        });
+    }
+
+    fn poll_qr_login(&mut self) {
+        let Some(login) = &mut self.qr_login else {
+            return;
+        };
+        let mut finished = None;
+        while let Ok(message) = login.receiver.try_recv() {
+            match message {
+                QrMessage::Code(code) => login.code = Some(code),
+                QrMessage::Finished(result) => finished = Some(result),
+            }
+        }
+        match finished {
+            None => {}
+            Some(Ok(account)) => {
+                self.qr_login = None;
+                self.login.username = account.clone();
+                self.login.password.clear();
+                self.login.steam_guard_code.clear();
+                self.login.qr_account = Some(account.clone());
+                self.downloader_kind = DownloaderKind::DepotDownloader;
+                self.save_login();
+                if self.error.is_none() {
+                    self.status_message = Some(format!(
+                        "Signed in as {account}. Downloads will use DepotDownloader."
+                    ));
+                }
+            }
+            Some(Err(error)) => {
+                self.qr_login = None;
+                self.error = Some(error);
+            }
         }
     }
 
@@ -961,6 +1065,7 @@ impl SteamPressApp {
                 self.login.username.clear();
                 self.login.password.clear();
                 self.login.steam_guard_code.clear();
+                self.login.qr_account = None;
                 self.status_message = Some("Credentials removed.".to_string());
             }
             Err(error) => self.error = Some(error.to_string()),
@@ -1054,6 +1159,8 @@ impl SteamPressApp {
             UiAction::SaveSettings => self.save_settings(),
             UiAction::SaveLogin => self.save_login(),
             UiAction::DeleteLogin => self.delete_login(),
+            UiAction::StartQrLogin => self.start_qr_login(),
+            UiAction::CancelQrLogin => self.qr_login = None,
             UiAction::SyncDepots => self.sync_depots(),
             UiAction::OpenOutput => {
                 let output = self.output_dir();
@@ -2291,12 +2398,42 @@ impl SteamPressApp {
                 if secondary_button(ui, palette, icons::TRASH, "Remove").clicked() {
                     action = Some(UiAction::DeleteLogin);
                 }
+                if self.qr_login.is_some() {
+                    if secondary_button(ui, palette, icons::X, "Cancel QR sign-in").clicked() {
+                        action = Some(UiAction::CancelQrLogin);
+                    }
+                } else if secondary_button(ui, palette, icons::PACKAGE, "Sign in with QR code")
+                    .clicked()
+                {
+                    action = Some(UiAction::StartQrLogin);
+                }
             });
+            if let Some(login) = &self.qr_login {
+                ui.add_space(10.0);
+                let hint = if let Some(code) = &login.code {
+                    draw_qr(ui, code);
+                    "Scan this code with the Steam mobile app, then approve the sign-in."
+                } else {
+                    ui.spinner();
+                    "Connecting to Steam..."
+                };
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(hint).size(11.5).color(palette.text));
+            } else if self.login.uses_qr() {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("Signed in with a QR code. Downloads use DepotDownloader.")
+                        .size(11.0)
+                        .color(palette.success),
+                );
+            }
             ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(
                     "Passwords are never logged and never passed on a command line to DepotDownloader. \
-                     A Steam Guard code is one-shot: enter a fresh code, then retry the failed job.",
+                     A Steam Guard code is one-shot: enter a fresh code, then retry the failed job. \
+                     With a QR code, no password is stored: DepotDownloader keeps a sign-in token, \
+                     which you can revoke from the Steam mobile app.",
                 )
                 .size(10.5)
                 .color(palette.muted),
@@ -2324,7 +2461,11 @@ impl SteamPressApp {
                         ui,
                         palette,
                         "Updates",
-                        "Checks GitHub releases for a newer GUI build.",
+                        if updater::ENABLED {
+                            "Checks GitHub releases for a newer GUI build."
+                        } else {
+                            "Turned off: this build never replaces itself."
+                        },
                     );
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2405,7 +2546,9 @@ impl SteamPressApp {
                     });
             }
             ui.add_space(8.0);
-            if secondary_button(ui, palette, icons::REFRESH, "Check for updates").clicked() {
+            if updater::ENABLED
+                && secondary_button(ui, palette, icons::REFRESH, "Check for updates").clicked()
+            {
                 check_update = true;
             }
         });
@@ -2438,6 +2581,7 @@ impl SteamPressApp {
 
         self.poll();
         self.poll_game_search();
+        self.poll_qr_login();
         self.poll_update(context);
         if !self.update_started {
             self.update_started = true;
@@ -2501,7 +2645,12 @@ impl SteamPressApp {
             }
         }
 
-        if self.running || self.searching_games || self.update.checking || self.update.installing {
+        if self.running
+            || self.searching_games
+            || self.qr_login.is_some()
+            || self.update.checking
+            || self.update.installing
+        {
             context.request_repaint_after(Duration::from_millis(120));
         }
     }
@@ -2510,6 +2659,22 @@ impl SteamPressApp {
 impl eframe::App for SteamPressApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         self.draw(context);
+    }
+}
+
+/// Draws the code dark on white in every theme, as scanners expect.
+fn draw_qr(ui: &mut egui::Ui, code: &QrCode) {
+    const MODULE: f32 = 6.0;
+    let size = egui::Vec2::splat(code.side() as f32 * MODULE);
+    let (area, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter_at(area);
+    painter.rect_filled(area, 0.0, egui::Color32::WHITE);
+    for y in 0..code.side() {
+        for x in (0..code.side()).filter(|x| code.is_dark(*x, y)) {
+            let corner = area.min + egui::vec2(x as f32, y as f32) * MODULE;
+            let module = egui::Rect::from_min_size(corner, egui::Vec2::splat(MODULE));
+            painter.rect_filled(module, 0.0, egui::Color32::BLACK);
+        }
     }
 }
 
@@ -3047,6 +3212,49 @@ mod tests {
         app.login.steam_guard_code = "  ABCDE  ".to_string();
         let options = app.pack_options().unwrap();
         assert_eq!(options.steam_guard_code.as_deref(), Some("ABCDE"));
+    }
+
+    #[test]
+    fn a_finished_qr_login_selects_depotdownloader_and_is_saved() {
+        let mut app = test_app("qr-login");
+        app.login.password = "old".to_string();
+        let (sender, receiver) = mpsc::channel();
+        app.qr_login = Some(QrLogin {
+            receiver,
+            cancel: CancellationToken::new(),
+            code: None,
+        });
+        app.tab = Tab::Settings;
+        let context = egui::Context::default();
+        let _ = context.run(egui::RawInput::default(), |context| app.draw(context));
+        assert!(app.qr_login.is_some());
+
+        sender
+            .send(QrMessage::Finished(Ok("alice".to_string())))
+            .unwrap();
+        drop(sender);
+        let _ = context.run(egui::RawInput::default(), |context| app.draw(context));
+        assert!(app.qr_login.is_none());
+        let options = app.pack_options().unwrap();
+        assert_eq!(options.downloader_kind, DownloaderKind::DepotDownloader);
+        assert!(options.credentials.qr_session && options.credentials.password.is_none());
+        let saved = CredentialStore::new(&app.paths)
+            .load(&app.settings.key)
+            .unwrap()
+            .unwrap();
+        assert!(saved.qr_session);
+
+        app.downloader_kind = DownloaderKind::SteamCmd;
+        assert!(app.pack_options().is_err());
+        app.login.password = "typed".to_string();
+        assert!(!app.pack_options().unwrap().credentials.qr_session);
+    }
+
+    #[test]
+    fn a_disabled_updater_never_starts() {
+        let mut app = test_app("updates-off");
+        app.start_update_check(&egui::Context::default());
+        assert_eq!(app.update.checking, updater::ENABLED);
     }
 
     #[test]

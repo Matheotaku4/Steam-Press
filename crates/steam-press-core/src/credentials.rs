@@ -23,6 +23,8 @@ const FORMAT_MAGIC: &str = "SPV1:";
 pub struct SavedCredentials {
     pub username: String,
     pub password: Option<String>,
+    /// Signed in with a QR code: DepotDownloader holds the token.
+    pub qr_session: bool,
 }
 
 pub fn generate_key() -> String {
@@ -112,9 +114,10 @@ impl CredentialStore {
             fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
         let payload = format!(
-            "{}\n{}",
+            "{}\n{}{}",
             credentials.username.trim(),
-            credentials.password.as_deref().unwrap_or("")
+            credentials.password.as_deref().unwrap_or(""),
+            if credentials.qr_session { "\nqr" } else { "" }
         );
         let encoded = format!("{FORMAT_MAGIC}{}", encrypt(&payload, key)?);
         write_private(&self.path, &encoded).map_err(|error| error.to_string())
@@ -141,7 +144,12 @@ impl CredentialStore {
             .next()
             .map(str::to_string)
             .filter(|password| !password.is_empty());
-        Ok(Some(SavedCredentials { username, password }))
+        let qr_session = lines.next() == Some("qr");
+        Ok(Some(SavedCredentials {
+            username,
+            password,
+            qr_session,
+        }))
     }
 
     pub fn clear(&self) -> io::Result<()> {
@@ -195,9 +203,17 @@ mod tests {
         let credentials = SavedCredentials {
             username: "alice".into(),
             password: Some("hunter2".into()),
+            qr_session: false,
         };
         store.save(&credentials, &key).unwrap();
         assert_eq!(store.load(&key).unwrap(), Some(credentials));
+        let qr = SavedCredentials {
+            username: "alice".into(),
+            password: None,
+            qr_session: true,
+        };
+        store.save(&qr, &key).unwrap();
+        assert_eq!(store.load(&key).unwrap(), Some(qr));
         store.clear().unwrap();
         assert_eq!(store.load(&key).unwrap(), None);
     }

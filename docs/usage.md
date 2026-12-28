@@ -24,6 +24,7 @@ Pour DepotDownloader, placez le binaire `DepotDownloader` dans le `PATH` ou indi
 ```bash
 cargo build --release -p steam-press-cli
 ./target/release/steam-press login          # ou : login --username anonymous
+./target/release/steam-press login --qr     # QR code et application mobile Steam, sans mot de passe
 ./target/release/steam-press doctor
 ./target/release/steam-press depots sync
 ```

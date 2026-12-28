@@ -7,6 +7,9 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+/// The updater stays enabled in this project.
+pub const ENABLED: bool = true;
+
 const OWNER: &str = "Matheotaku4";
 const REPO: &str = "Steam-Press";
 const USER_AGENT: &str = "SteamPress-GUI-Updater";

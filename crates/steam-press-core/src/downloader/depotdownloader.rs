@@ -29,7 +29,7 @@ impl DepotDownloader {
         Self::new(settings.depotdownloader_path.clone())
     }
 
-    fn locate(&self) -> Result<PathBuf, DownloadError> {
+    pub(super) fn locate(&self) -> Result<PathBuf, DownloadError> {
         tooling::find_executable(
             self.binary.as_deref(),
             &["DepotDownloader", "depotdownloader"],
@@ -87,6 +87,7 @@ impl Downloader for DepotDownloader {
         let input = stdin_input(&request.credentials, request.steam_guard_code.as_deref())?;
         let output = run_streaming_with_input(command, &self.cancel, sink, input)?;
 
+        check_session(&request.credentials, &output)?;
         if output.code != 0 {
             return Err(classify_failure(output));
         }
@@ -122,17 +123,14 @@ impl Downloader for DepotDownloader {
             .arg(&request.workshop_id)
             .arg("-dir")
             .arg(&request.work_dir);
-        if !request.credentials.is_anonymous() {
-            command
-                .arg("-username")
-                .arg(request.credentials.username.trim());
-            if has_steam_guard_code(request.steam_guard_code.as_deref()) {
-                command.arg("-no-mobile");
-            }
-        }
+        command.args(login_args(
+            &request.credentials,
+            request.steam_guard_code.as_deref(),
+        ));
 
         let input = stdin_input(&request.credentials, request.steam_guard_code.as_deref())?;
         let output = run_streaming_with_input(command, &self.cancel, sink, input)?;
+        check_session(&request.credentials, &output)?;
         if output.code != 0 {
             return Err(classify_failure(output));
         }
@@ -230,15 +228,46 @@ pub fn build_args(request: &DownloadRequest) -> Vec<String> {
         args.push("-validate".to_string());
     }
 
-    if !request.credentials.is_anonymous() {
-        args.push("-username".to_string());
-        args.push(request.credentials.username.trim().to_string());
-        if has_steam_guard_code(request.steam_guard_code.as_deref()) {
-            args.push("-no-mobile".to_string());
-        }
-    }
-
+    args.extend(login_args(
+        &request.credentials,
+        request.steam_guard_code.as_deref(),
+    ));
     args
+}
+
+fn login_args(credentials: &super::Credentials, steam_guard_code: Option<&str>) -> Vec<String> {
+    if credentials.is_anonymous() {
+        return Vec::new();
+    }
+    let mut args = vec![
+        "-username".to_string(),
+        credentials.username.trim().to_string(),
+    ];
+    if credentials.qr_session {
+        // Reads the token stored by the QR sign-in.
+        args.push("-remember-password".to_string());
+    } else if has_steam_guard_code(steam_guard_code) {
+        args.push("-no-mobile".to_string());
+    }
+    args
+}
+
+/// Without a valid token DepotDownloader falls back to asking for a password,
+/// which would be a confusing error for someone who never gave one.
+fn check_session(
+    credentials: &super::Credentials,
+    output: &CommandOutput,
+) -> Result<(), DownloadError> {
+    let lost = ["Access token was rejected", "Enter account password for"]
+        .iter()
+        .any(|text| output.output.contains(text));
+    if credentials.qr_session && lost {
+        return Err(DownloadError::Failed(
+            "the QR code sign-in has expired; sign in again (CLI: steam-press login --qr, GUI: Settings > Steam account)"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn has_steam_guard_code(code: Option<&str>) -> bool {
@@ -264,7 +293,7 @@ fn stdin_input(
     credentials: &super::Credentials,
     steam_guard_code: Option<&str>,
 ) -> Result<Option<String>, DownloadError> {
-    if credentials.is_anonymous() {
+    if credentials.is_anonymous() || credentials.qr_session {
         return Ok(None);
     }
     let Some(password) = credentials
@@ -371,6 +400,7 @@ mod tests {
             Credentials {
                 username: "alice".into(),
                 password: Some("secret".into()),
+                qr_session: false,
             },
             &work_dir,
         );
@@ -391,6 +421,7 @@ mod tests {
         let credentials = Credentials {
             username: "alice".into(),
             password: Some("secret".into()),
+            qr_session: false,
         };
         assert_eq!(
             stdin_input(&credentials, Some(" ABCDE ")).unwrap(),
@@ -405,6 +436,7 @@ mod tests {
                 &Credentials {
                     username: "alice".into(),
                     password: Some(" secret ".into()),
+                    qr_session: false,
                 },
                 None
             )
@@ -418,12 +450,36 @@ mod tests {
     }
 
     #[test]
+    fn a_qr_session_uses_the_stored_token() {
+        let credentials = Credentials {
+            username: "alice".into(),
+            password: None,
+            qr_session: true,
+        };
+        assert_eq!(
+            login_args(&credentials, Some("ABCDE")),
+            ["-username", "alice", "-remember-password"]
+        );
+        assert_eq!(stdin_input(&credentials, None).unwrap(), None);
+        let output = |text: &str| CommandOutput {
+            code: 1,
+            output: text.to_string(),
+        };
+        let expired = output("Access token was rejected (Expired).");
+        let error = check_session(&credentials, &expired).unwrap_err();
+        assert!(error.to_string().contains("sign in again"), "{error}");
+        assert!(check_session(&credentials, &output("disk full")).is_ok());
+        assert!(check_session(&Credentials::anonymous(), &expired).is_ok());
+    }
+
+    #[test]
     fn build_args_adds_no_mobile_only_with_a_code() {
         let mut request = DownloadRequest::for_job(
             GameJob::new(Platform::Linux64, "2379780"),
             Credentials {
                 username: "alice".into(),
                 password: Some("secret".into()),
+                qr_session: false,
             },
             Path::new("/tmp/dl"),
         );
@@ -451,6 +507,7 @@ mod tests {
             Credentials {
                 username: "alice".into(),
                 password: Some("secret".into()),
+                qr_session: false,
             },
             Path::new("/tmp/dl"),
         );

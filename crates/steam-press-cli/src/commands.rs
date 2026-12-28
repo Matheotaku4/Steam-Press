@@ -362,6 +362,9 @@ fn login(cli: &Cli, args: &LoginArgs) -> Result<ExitCode, String> {
     let (paths, mut settings) = support::load_settings(cli)?;
     settings.ensure_key();
     settings.save(&paths).map_err(|error| error.to_string())?;
+    if args.qr {
+        return login_with_qr(cli, &paths, &settings);
+    }
 
     let username = match &args.username {
         Some(username) => username.clone(),
@@ -392,12 +395,38 @@ fn login(cli: &Cli, args: &LoginArgs) -> Result<ExitCode, String> {
         return Err("empty password".to_string());
     }
 
-    support::save_credentials(&paths, &settings, &username, Some(&password))?;
+    support::save_credentials(&paths, &settings, &username, Some(&password), false)?;
     if cli.json {
         print_json(serde_json::json!({"ok": true, "username": username}))?;
     } else {
         println!("Credentials saved for {username}.");
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn login_with_qr(
+    cli: &Cli,
+    paths: &config::Paths,
+    settings: &config::Settings,
+) -> Result<ExitCode, String> {
+    if cli.json {
+        return Err("--qr shows a code to scan and cannot be used with --json".to_string());
+    }
+    println!("Connecting to Steam...");
+    let username = downloader::qr_login::sign_in(
+        settings,
+        paths,
+        &steam_press_core::events::CancellationToken::new(),
+        |code| {
+            println!(
+                "\n{}\nScan this code with the Steam mobile app (Steam Guard tab).",
+                code.to_ansi()
+            );
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    support::save_credentials(paths, settings, &username, None, true)?;
+    println!("Signed in as {username}. Downloads will use DepotDownloader.");
     Ok(ExitCode::SUCCESS)
 }
 
@@ -672,7 +701,7 @@ fn pack(cli: &Cli, args: &PackArgs) -> Result<ExitCode, String> {
     let options = PackOptions {
         settings,
         paths,
-        downloader_kind: args.downloader.map(Into::into).unwrap_or_default(),
+        downloader_kind: credentials.engine(args.downloader.map(Into::into))?,
         dry_run: args.dry_run,
         fresh: args.fresh,
         credentials,
@@ -961,7 +990,7 @@ fn workshop(cli: &Cli, action: &WorkshopAction) -> Result<ExitCode, String> {
             let options = PackOptions {
                 settings,
                 paths,
-                downloader_kind: downloader.map(Into::into).unwrap_or_default(),
+                downloader_kind: credentials.engine(downloader.map(Into::into))?,
                 dry_run: false,
                 fresh: false,
                 credentials,

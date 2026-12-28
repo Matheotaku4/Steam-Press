@@ -36,12 +36,14 @@ pub fn save_credentials(
     settings: &Settings,
     username: &str,
     password: Option<&str>,
+    qr_session: bool,
 ) -> Result<(), String> {
     let store = CredentialStore::new(paths);
     store.save(
         &SavedCredentials {
             username: username.to_string(),
             password: password.map(str::to_string),
+            qr_session,
         },
         &settings.key,
     )
@@ -59,6 +61,7 @@ pub fn credentials(
         Some(saved) => Ok(Credentials {
             username: saved.username,
             password: saved.password,
+            qr_session: saved.qr_session,
         }),
         None => Err("no saved credentials: run `steam-press login` or use --anonymous".to_string()),
     }

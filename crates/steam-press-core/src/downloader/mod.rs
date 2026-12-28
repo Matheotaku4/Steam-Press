@@ -2,6 +2,7 @@
 
 pub mod depotdownloader;
 pub(crate) mod process;
+pub mod qr_login;
 pub mod steamcmd;
 
 use crate::config::Settings;
@@ -51,6 +52,9 @@ impl DownloaderKind {
 pub struct Credentials {
     pub username: String,
     pub password: Option<String>,
+    /// The account signed in with a QR code. DepotDownloader holds the token,
+    /// so no other engine can use it.
+    pub qr_session: bool,
 }
 
 /// Trims a Steam Guard code and drops an empty value, so engines never send
@@ -67,11 +71,24 @@ impl Credentials {
         Self {
             username: "anonymous".to_string(),
             password: None,
+            qr_session: false,
         }
     }
 
     pub fn is_anonymous(&self) -> bool {
         self.username.trim().is_empty() || self.username.trim().eq_ignore_ascii_case("anonymous")
+    }
+
+    /// Engine to use with this account, given the user's choice if any.
+    pub fn engine(&self, requested: Option<DownloaderKind>) -> Result<DownloaderKind, String> {
+        match requested {
+            Some(DownloaderKind::SteamCmd) if self.qr_session => Err(
+                "SteamCMD cannot use a QR code sign-in: choose DepotDownloader, or save a password"
+                    .to_string(),
+            ),
+            None if self.qr_session => Ok(DownloaderKind::DepotDownloader),
+            _ => Ok(requested.unwrap_or_default()),
+        }
     }
 }
 
@@ -285,11 +302,27 @@ mod tests {
     }
 
     #[test]
+    fn a_qr_session_needs_depotdownloader() {
+        let qr = Credentials {
+            username: "alice".into(),
+            password: None,
+            qr_session: true,
+        };
+        assert_eq!(qr.engine(None), Ok(DownloaderKind::DepotDownloader));
+        assert!(qr.engine(Some(DownloaderKind::SteamCmd)).is_err());
+        assert_eq!(
+            Credentials::anonymous().engine(None),
+            Ok(DownloaderKind::SteamCmd)
+        );
+    }
+
+    #[test]
     fn anonymous_detection_and_branch_password() {
         assert!(Credentials::anonymous().is_anonymous());
         assert!(!Credentials {
             username: "alice".into(),
-            password: None
+            password: None,
+            qr_session: false,
         }
         .is_anonymous());
 
