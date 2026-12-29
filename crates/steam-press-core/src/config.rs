@@ -140,7 +140,7 @@ impl Default for Settings {
             key: String::new(),
             verify_archives: true,
             disk_margin_mb: 1024,
-            include_patch_notes: true,
+            include_patch_notes: false,
         }
     }
 }
