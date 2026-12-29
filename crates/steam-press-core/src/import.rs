@@ -190,7 +190,14 @@ pub fn import_local(
         }
     };
     let store = crate::steam::fetch_store_info(&options.appid).ok();
-    import_local_with_info(options, info, store, sink)
+    let patch_notes = if options.settings.include_patch_notes {
+        crate::steam::fetch_patch_notes(&options.appid)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    import_local_with_info(options, info, store, patch_notes, sink)
 }
 
 /// Testable import path with pre-fetched Steam metadata.
@@ -198,6 +205,7 @@ pub fn import_local_with_info(
     options: &ImportOptions,
     info: Option<AppInfo>,
     store: Option<StoreInfo>,
+    patch_notes: Option<crate::steam::PatchNotes>,
     sink: EventSink,
 ) -> Result<ImportOutcome, PipelineError> {
     let started = Instant::now();
@@ -414,6 +422,11 @@ pub fn import_local_with_info(
                 manifest_id: depot.manifest_id.clone(),
             })
             .collect(),
+        patch_notes: if options.settings.include_patch_notes {
+            patch_notes.as_ref().map(template::format_patch_notes)
+        } else {
+            None
+        },
     };
     let custom_template = options
         .settings
@@ -514,7 +527,7 @@ mod tests {
     }
 
     fn import(options: &ImportOptions) -> Result<ImportOutcome, PipelineError> {
-        import_local_with_info(options, Some(newer_info()), None, EventSink::noop())
+        import_local_with_info(options, Some(newer_info()), None, None, EventSink::noop())
     }
 
     fn edit_app_manifest(options: &ImportOptions, from: &str, to: &str) {

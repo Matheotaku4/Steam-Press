@@ -2559,6 +2559,13 @@ impl SteamPressApp {
                 &mut self.settings.upload_crew_mode,
                 "Include Upload Crew metadata in the release notes",
             );
+            ui.checkbox(
+                &mut self.settings.include_patch_notes,
+                "Pull Steam patch notes into the release notes",
+            )
+            .on_hover_text(
+                "Fetches the latest Steam patch notes (or official announcement) and adds them in a spoiler block.",
+            );
         });
 
         ui.add_space(14.0);

@@ -38,5 +38,5 @@ pub use import::{import_local, ImportOptions, ImportOutcome};
 pub use pack::{PackOptions, PackOutcome, PackStatus, Packer, PipelineError, Preflight};
 pub use platform::Platform;
 pub use queue::{GameJob, QueueLoad, WorkshopJob};
-pub use steam::{AppInfo, DepotEntry, StoreInfo, StoreSearchItem};
+pub use steam::{AppInfo, DepotEntry, PatchNotes, StoreInfo, StoreSearchItem};
 pub use workshop::{WorkshopOutcome, WorkshopPacker};
