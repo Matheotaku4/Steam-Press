@@ -112,6 +112,8 @@ pub struct Settings {
     pub key: String,
     pub verify_archives: bool,
     pub disk_margin_mb: u64,
+    /// Pull Steam patch notes into the generated release info files.
+    pub include_patch_notes: bool,
 }
 
 impl Default for Settings {
@@ -138,6 +140,7 @@ impl Default for Settings {
             key: String::new(),
             verify_archives: true,
             disk_margin_mb: 1024,
+            include_patch_notes: false,
         }
     }
 }
@@ -199,6 +202,9 @@ impl Settings {
         if ini.get("SSP", "verifyarchives").is_some() {
             settings.verify_archives = flag(&ini, "verifyarchives");
         }
+        if ini.get("SSP", "includepatchnotes").is_some() {
+            settings.include_patch_notes = flag(&ini, "includepatchnotes");
+        }
         if let Ok(margin) = text(&ini, "diskmarginmb").parse::<u64>() {
             settings.disk_margin_mb = margin;
         }
@@ -237,6 +243,11 @@ impl Settings {
             "SSP",
             "verifyarchives",
             if self.verify_archives { "1" } else { "0" },
+        );
+        ini.set(
+            "SSP",
+            "includepatchnotes",
+            if self.include_patch_notes { "1" } else { "0" },
         );
         ini.set("SSP", "diskmarginmb", &self.disk_margin_mb.to_string());
         ini.set("SSP", "key", &self.key);

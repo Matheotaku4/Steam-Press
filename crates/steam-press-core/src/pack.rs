@@ -10,7 +10,7 @@ use crate::downloader::{
 use crate::events::{CancellationToken, EventSink, FinishStatus, PackEvent, Stage};
 use crate::naming;
 use crate::queue::GameJob;
-use crate::steam::{self, DepotEntry, StoreInfo};
+use crate::steam::{self, DepotEntry, PatchNotes, StoreInfo};
 use crate::template::{self, TemplateData, TemplateDepot};
 use crate::tooling;
 use crate::verify::{self, Inventory, VerifyError};
@@ -35,6 +35,7 @@ pub struct Preflight {
     pub build_time: Option<DateTime<Utc>>,
     pub depots: Vec<DepotEntry>,
     pub store: Option<StoreInfo>,
+    pub patch_notes: Option<PatchNotes>,
 }
 
 pub type PreflightFn = Arc<dyn Fn(&GameJob) -> Result<Preflight, PipelineError> + Send + Sync>;
@@ -216,7 +217,11 @@ pub struct Packer {
 
 impl Packer {
     pub fn new(options: PackOptions) -> Self {
-        Self::with_preflight(options, Arc::new(fetch_preflight))
+        let include_patch_notes = options.settings.include_patch_notes;
+        Self::with_preflight(
+            options,
+            Arc::new(move |job| fetch_preflight(job, include_patch_notes)),
+        )
     }
 
     pub fn with_preflight(options: PackOptions, preflight: PreflightFn) -> Self {
@@ -706,6 +711,14 @@ impl Packer {
             filehost: self.options.settings.filehost.clone(),
             upload_date: Utc::now().format("%Y-%m-%d").to_string(),
             depots: template_depots.clone(),
+            patch_notes: if self.options.settings.include_patch_notes {
+                preflight
+                    .patch_notes
+                    .as_ref()
+                    .map(template::format_patch_notes)
+            } else {
+                None
+            },
         };
 
         let info_files = match template::write_info_files(
@@ -775,9 +788,14 @@ impl Packer {
     }
 }
 
-fn fetch_preflight(job: &GameJob) -> Result<Preflight, PipelineError> {
+fn fetch_preflight(job: &GameJob, include_patch_notes: bool) -> Result<Preflight, PipelineError> {
     let info = steam::fetch_app_info(&job.appid, &job.branch).map_err(PipelineError::Steam)?;
     let store = steam::fetch_store_info(&job.appid).ok();
+    let patch_notes = if include_patch_notes {
+        steam::fetch_patch_notes(&job.appid).ok().flatten()
+    } else {
+        None
+    };
     Ok(Preflight {
         appid: info.appid,
         name: info.name,
@@ -786,6 +804,7 @@ fn fetch_preflight(job: &GameJob) -> Result<Preflight, PipelineError> {
         build_time: info.build_time,
         depots: info.depots,
         store,
+        patch_notes,
     })
 }
 
@@ -1131,6 +1150,7 @@ mod tests {
                 shared_owner: None,
             }],
             store: None,
+            patch_notes: None,
         })
     }
 

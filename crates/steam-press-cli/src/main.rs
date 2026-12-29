@@ -208,6 +208,12 @@ pub struct PackArgs {
     /// Steam Guard code from the email or the authenticator app.
     #[arg(long)]
     pub steam_guard_code: Option<String>,
+    /// Pull Steam patch notes into the generated release info files.
+    #[arg(long, conflicts_with = "no_patch_notes")]
+    pub patch_notes: bool,
+    /// Do not pull Steam patch notes into the generated release info files.
+    #[arg(long, conflicts_with = "patch_notes")]
+    pub no_patch_notes: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -232,6 +238,12 @@ pub struct ImportArgs {
     pub no_compress: bool,
     #[arg(long)]
     pub fresh: bool,
+    /// Pull Steam patch notes into the generated release info files.
+    #[arg(long, conflicts_with = "no_patch_notes")]
+    pub patch_notes: bool,
+    /// Do not pull Steam patch notes into the generated release info files.
+    #[arg(long, conflicts_with = "patch_notes")]
+    pub no_patch_notes: bool,
 }
 
 #[derive(Debug, clap::Args)]

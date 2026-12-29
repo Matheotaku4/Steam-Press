@@ -678,6 +678,11 @@ fn pack(cli: &Cli, args: &PackArgs) -> Result<ExitCode, String> {
     if skip_compression {
         settings.skip_compression = true;
     }
+    if args.patch_notes {
+        settings.include_patch_notes = true;
+    } else if args.no_patch_notes {
+        settings.include_patch_notes = false;
+    }
 
     let credentials = support::credentials(&paths, &settings, args.anonymous)?;
     let depot_names = support::depot_names(&paths);
@@ -778,6 +783,11 @@ fn import(cli: &Cli, args: &ImportArgs) -> Result<ExitCode, String> {
     settings.compressor = compressor;
     if skip {
         settings.skip_compression = true;
+    }
+    if args.patch_notes {
+        settings.include_patch_notes = true;
+    } else if args.no_patch_notes {
+        settings.include_patch_notes = false;
     }
     let sink = if cli.json {
         steam_press_core::events::EventSink::noop()

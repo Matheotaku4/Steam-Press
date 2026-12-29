@@ -4,6 +4,18 @@ All notable changes are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Optional Steam patch notes in release info files (off by default): fetches the
+  latest Steam Community patch notes (falling back to the latest official
+  announcement), converts Steam BBCode to phpBB, and includes them in a
+  `Patch Notes` spoiler block (also available as `{{patch_notes}}` in custom
+  templates).
+- Enable via Settings (`includepatchnotes`), or per run with `--patch-notes` /
+  `--no-patch-notes` on `pack` and `import`.
+
 ## [1.1.0] - 2026-12-28
 
 ### Added

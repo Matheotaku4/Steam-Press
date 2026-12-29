@@ -7,6 +7,7 @@ use std::time::Duration;
 const INFO_URL: &str = "https://api.steamcmd.net/v1/info";
 const STORE_URL: &str = "https://store.steampowered.com/api/appdetails";
 const SEARCH_URL: &str = "https://store.steampowered.com/api/storesearch";
+const NEWS_URL: &str = "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/";
 const USER_AGENT: &str = "SteamPress/0.5";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +41,14 @@ pub struct StoreInfo {
     pub name: String,
     pub short_description: String,
     pub website: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchNotes {
+    pub title: String,
+    pub url: String,
+    pub date: Option<DateTime<Utc>>,
+    pub contents: String,
 }
 
 fn client() -> Result<reqwest::blocking::Client, String> {
@@ -279,6 +288,82 @@ pub fn fetch_store_info(appid: &str) -> Result<StoreInfo, String> {
     parse_store_info(appid, &body)
 }
 
+fn parse_news_item(item: &Value) -> Option<PatchNotes> {
+    let title = item
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let contents = item
+        .get("contents")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if title.is_empty() && contents.is_empty() {
+        return None;
+    }
+    let url = item
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(normalize_https)
+        .unwrap_or_default();
+    let date = item
+        .get("date")
+        .and_then(number_or_string)
+        .and_then(|seconds| seconds.parse::<i64>().ok())
+        .filter(|&seconds| seconds > 0)
+        .and_then(|seconds| DateTime::from_timestamp(seconds, 0));
+    Some(PatchNotes {
+        title,
+        url,
+        date,
+        contents,
+    })
+}
+
+fn has_patchnotes_tag(item: &Value) -> bool {
+    item.get("tags")
+        .and_then(Value::as_array)
+        .is_some_and(|tags| {
+            tags.iter()
+                .filter_map(Value::as_str)
+                .any(|tag| tag.eq_ignore_ascii_case("patchnotes"))
+        })
+}
+
+/// Picks the latest announcement tagged as `patchnotes`, falling back to the
+/// latest official announcement when none carry that tag.
+pub fn parse_patch_notes(json: &str) -> Result<Option<PatchNotes>, String> {
+    let root: Value =
+        serde_json::from_str(json).map_err(|error| format!("invalid news JSON: {error}"))?;
+    let Some(items) = root.pointer("/appnews/newsitems").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let tagged = items
+        .iter()
+        .filter(|item| has_patchnotes_tag(item))
+        .find_map(parse_news_item);
+    if tagged.is_some() {
+        return Ok(tagged);
+    }
+    Ok(items.iter().find_map(parse_news_item))
+}
+
+/// Fetches the latest Steam Community patch notes (or official announcement)
+/// for an app.
+pub fn fetch_patch_notes(appid: &str) -> Result<Option<PatchNotes>, String> {
+    let appid = appid.trim();
+    let url = format!(
+        "{NEWS_URL}?appid={appid}&count=10&maxlength=0&feeds=steam_community_announcements"
+    );
+    let body = get_text(&url)?;
+    parse_patch_notes(&body)
+}
+
 /// Searches the public Steam store by game name.
 pub fn search_store(term: &str) -> Result<Vec<StoreSearchItem>, String> {
     let term = term.trim();
@@ -427,5 +512,58 @@ mod tests {
             normalize_https("https://example.com/http-guide"),
             "https://example.com/http-guide"
         );
+    }
+
+    #[test]
+    fn parses_patch_notes_preferring_patchnotes_tag() {
+        let json = r#"{
+            "appnews": {
+                "appid": 2379780,
+                "newsitems": [
+                    {
+                        "title": "Community Spotlight",
+                        "url": "http://store.steampowered.com/news/app/2379780/view/1",
+                        "contents": "Some promo post",
+                        "date": 1709100000,
+                        "tags": ["mod_reviewed"]
+                    },
+                    {
+                        "title": "Update 1.0.1g",
+                        "url": "http://store.steampowered.com/news/app/2379780/view/2",
+                        "contents": "[h2]Fixes[/h2]\n[list][*]Fixed crash[/list]",
+                        "date": 1709000000,
+                        "tags": ["patchnotes", "mod_reviewed"]
+                    }
+                ]
+            }
+        }"#;
+        let notes = parse_patch_notes(json).unwrap().unwrap();
+        assert_eq!(notes.title, "Update 1.0.1g");
+        assert_eq!(
+            notes.url,
+            "https://store.steampowered.com/news/app/2379780/view/2"
+        );
+        assert!(notes.date.is_some());
+        assert!(notes.contents.contains("Fixed crash"));
+    }
+
+    #[test]
+    fn parses_patch_notes_falling_back_to_latest_announcement() {
+        let json = r#"{
+            "appnews": {
+                "appid": 2379780,
+                "newsitems": [
+                    {
+                        "title": "Launch Day",
+                        "url": "https://store.steampowered.com/news/app/2379780/view/1",
+                        "contents": "Welcome!",
+                        "date": 1709100000
+                    }
+                ]
+            }
+        }"#;
+        let notes = parse_patch_notes(json).unwrap().unwrap();
+        assert_eq!(notes.title, "Launch Day");
+        assert_eq!(notes.contents, "Welcome!");
     }
 }
