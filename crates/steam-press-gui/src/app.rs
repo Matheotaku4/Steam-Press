@@ -1255,12 +1255,14 @@ impl SteamPressApp {
     }
 
     fn sync_depots(&mut self) {
-        match DepotNames::from_official_source() {
-            Ok(names) => match names.save(self.paths.depots_file()) {
+        let mut names = self.depot_names.clone();
+        match names.sync() {
+            Ok(added) => match names.save(self.paths.depots_file()) {
                 Ok(()) => {
                     let count = names.len();
                     self.depot_names = names;
-                    self.depot_notice = Some(format!("{count} depot names synchronized."));
+                    self.depot_notice =
+                        Some(format!("{count} depot names synchronized ({added} new)."));
                 }
                 Err(error) => self.depot_notice = Some(format!("Write failed: {error}")),
             },

@@ -4,6 +4,22 @@ All notable changes are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Depots missing from `depots.ini` now resolve DLC titles via Steam's app info
+  (`dlcappid`) and fall back to readable names built from the app title and
+  depot OS, architecture, and language metadata instead of literal `DepotName`.
+- `info` resolves depot names using `depots.ini` and the same DLC/fallback
+  logic.
+
+### Changed
+
+- `depots sync` merges upstream names into the local `depots.ini` instead of
+  overwriting manual additions, and reports `added` alongside `count` in its
+  JSON output.
+
 ## [1.1.0] - 2026-12-28
 
 ### Added
