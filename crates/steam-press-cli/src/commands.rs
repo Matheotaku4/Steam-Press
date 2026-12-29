@@ -10,7 +10,7 @@ use steam_press_core::archive;
 use steam_press_core::compressor::Compressor;
 use steam_press_core::config;
 use steam_press_core::credentials::CredentialStore;
-use steam_press_core::depots::DepotNames;
+use steam_press_core::depots::{self, DepotNames};
 use steam_press_core::diff;
 use steam_press_core::downloader::{self, Downloader};
 use steam_press_core::import::{self, ImportOptions, ImportOutcome};
@@ -431,8 +431,15 @@ fn login_with_qr(
 }
 
 fn info(cli: &Cli, args: &InfoArgs) -> Result<ExitCode, String> {
-    let (_paths, _settings) = support::load_settings(cli)?;
-    let app = steam::fetch_app_info(&args.appid, &args.branch)?;
+    let (paths, _settings) = support::load_settings(cli)?;
+    let mut app = steam::fetch_app_info(&args.appid, &args.branch)?;
+    let known = support::depot_names(&paths);
+    let dlc_names = steam::resolve_dlc_names(&app.depots, &known);
+    let app_name = app.name.clone();
+    for depot in &mut app.depots {
+        depot.name =
+            depots::resolve_depot_name(&depot.depot_id, &known, Some(depot), &app_name, &dlc_names);
+    }
     if cli.json {
         let store = steam::fetch_store_info(&args.appid).ok();
         print_json(info_json(&app, store.as_ref()))?;
@@ -1067,14 +1074,15 @@ fn depots(cli: &Cli, action: &DepotsAction) -> Result<ExitCode, String> {
     match action {
         DepotsAction::Sync => {
             let (paths, _) = support::load_settings(cli)?;
-            let names = DepotNames::from_official_source()?;
+            let mut names = support::depot_names(&paths);
+            let added = names.sync()?;
             names
                 .save(paths.depots_file())
                 .map_err(|error| error.to_string())?;
             if cli.json {
-                print_json(serde_json::json!({"ok": true, "count": names.len()}))?;
+                print_json(serde_json::json!({"ok": true, "count": names.len(), "added": added}))?;
             } else {
-                println!("{} depot names synchronized.", names.len());
+                println!("{} depot names synchronized ({added} new).", names.len());
             }
         }
         DepotsAction::Lookup { depot_id } => {
@@ -1194,6 +1202,9 @@ mod tests {
             dlc_appid: None,
             size_bytes: Some(1024),
             shared_owner: None,
+            os_list: None,
+            os_arch: None,
+            language: None,
         }
     }
 

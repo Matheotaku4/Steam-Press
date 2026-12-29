@@ -37,7 +37,7 @@ produisent pas d'objet JSON, même avec `--json`.
 | `queue add/remove/move/clear/import/export` | `file`, `count`, et `added` pour l'import |
 | `workshop list` | `file`, `jobs[]` (`appid`, `workshopId`), `warnings[]` |
 | `workshop add/import/export` | `file`, `count`, `added` |
-| `depots sync` | `count` |
+| `depots sync` | `count`, `added` |
 | `depots lookup` | `depotId`, `name` |
 | `depots list` | `count`, `depots[]` |
 | `pack` | `jobs[]` (`job`, `status`, `error`, `output`, `infoFiles`, `buildId`, `durationMs`, `depots[]`) |

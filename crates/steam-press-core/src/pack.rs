@@ -3,7 +3,7 @@
 use crate::acf::{self, AcfDepot, AcfJob, SharedDepot};
 use crate::archive;
 use crate::config::{Paths, Settings};
-use crate::depots::DepotNames;
+use crate::depots::{self, DepotNames};
 use crate::downloader::{
     self, process, Credentials, DownloadError, DownloadReport, DownloadRequest, DownloaderKind,
 };
@@ -611,11 +611,21 @@ impl Packer {
             .unwrap_or_default();
         installed.sort_by_key(|depot| depot.depot_id.parse::<u64>().unwrap_or(u64::MAX));
 
-        let api_names: HashMap<String, String> = preflight
+        let known_entries: HashMap<&str, &DepotEntry> = preflight
             .depots
             .iter()
-            .map(|depot| (depot.depot_id.clone(), depot.name.clone()))
+            .map(|depot| (depot.depot_id.as_str(), depot))
             .collect();
+
+        let relevant_depots: Vec<DepotEntry> = if installed.is_empty() {
+            preflight.depots.clone()
+        } else {
+            installed
+                .iter()
+                .filter_map(|depot| known_entries.get(depot.depot_id.as_str()).copied().cloned())
+                .collect()
+        };
+        let dlc_names = steam::resolve_dlc_names(&relevant_depots, &self.options.depot_names);
 
         let template_depots: Vec<TemplateDepot> = if installed.is_empty() {
             preflight
@@ -623,13 +633,13 @@ impl Packer {
                 .iter()
                 .map(|depot| TemplateDepot {
                     depot_id: depot.depot_id.clone(),
-                    depot_name: self
-                        .options
-                        .depot_names
-                        .get(&depot.depot_id)
-                        .map(str::to_string)
-                        .or_else(|| Some(depot.name.clone()))
-                        .unwrap_or_default(),
+                    depot_name: depots::resolve_depot_name(
+                        &depot.depot_id,
+                        &self.options.depot_names,
+                        Some(depot),
+                        &game_name,
+                        &dlc_names,
+                    ),
                     manifest_id: depot.manifest_id.clone(),
                 })
                 .collect()
@@ -638,13 +648,13 @@ impl Packer {
                 .iter()
                 .map(|depot| TemplateDepot {
                     depot_id: depot.depot_id.clone(),
-                    depot_name: self
-                        .options
-                        .depot_names
-                        .get(&depot.depot_id)
-                        .map(str::to_string)
-                        .or_else(|| api_names.get(&depot.depot_id).cloned())
-                        .unwrap_or_default(),
+                    depot_name: depots::resolve_depot_name(
+                        &depot.depot_id,
+                        &self.options.depot_names,
+                        known_entries.get(depot.depot_id.as_str()).copied(),
+                        &game_name,
+                        &dlc_names,
+                    ),
                     manifest_id: depot.manifest.clone(),
                 })
                 .collect()
@@ -1053,6 +1063,9 @@ fn verified_depots(preflight: &Preflight, inventory: &Inventory) -> Vec<DepotEnt
                 shared_owner: known
                     .and_then(|known| known.shared_owner.clone())
                     .or_else(|| redistributable.then(|| REDIST_APPID.to_string())),
+                os_list: known.and_then(|known| known.os_list.clone()),
+                os_arch: known.and_then(|known| known.os_arch.clone()),
+                language: known.and_then(|known| known.language.clone()),
             }
         })
         .collect()
@@ -1129,6 +1142,9 @@ mod tests {
                 dlc_appid: None,
                 size_bytes: Some(1024),
                 shared_owner: None,
+                os_list: None,
+                os_arch: None,
+                language: None,
             }],
             store: None,
         })
